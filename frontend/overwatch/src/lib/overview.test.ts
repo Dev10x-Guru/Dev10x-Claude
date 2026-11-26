@@ -1,8 +1,21 @@
 import { describe, expect, it } from "vitest";
 
-import { byUrgency, countMarks, isOverviewHash, lastWord, progress, waitingItems } from "./overview";
-import { makeSession as session } from "./testing";
-import type { Decision, Prompt, SessionRecap, ToolCallPreview } from "./types";
+import {
+  ALL_PROJECTS,
+  byUrgency,
+  inProject,
+  inState,
+  isOverviewHash,
+  lastWord,
+  progress,
+  projectCounts,
+  projectOf,
+  stateCounts,
+  waitingSessions,
+  waitsNow,
+} from "./overview";
+import { makeSession as session, makeWorkspace } from "./testing";
+import type { Decision, SessionRecap } from "./types";
 
 const decision = (id: string, created: string): Decision => ({
   decision_id: id,
@@ -14,23 +27,6 @@ const decision = (id: string, created: string): Decision => ({
   created,
 });
 
-const preview = (tool: string, title = "", body = ""): ToolCallPreview => ({
-  tool,
-  title,
-  kind: "command",
-  body,
-  truncated: false,
-});
-
-const prompt: Prompt = {
-  question: "Which hub?",
-  options: [
-    { key: "1", label: "Relay", detail: "", selected: true },
-    { key: "2", label: "mc", detail: "", selected: false },
-  ],
-  context: [],
-};
-
 const recap = (overrides: Partial<SessionRecap> = {}): SessionRecap => ({
   tasks_done: 0,
   tasks_total: 0,
@@ -39,6 +35,9 @@ const recap = (overrides: Partial<SessionRecap> = {}): SessionRecap => ({
   last_said_at: "",
   ...overrides,
 });
+
+const waiting = (id: string, decisions: Decision[] = []) =>
+  session({ session_id: id, status: "waiting", group: "needs-you", decisions });
 
 describe("isOverviewHash", () => {
   it.each([
@@ -51,86 +50,75 @@ describe("isOverviewHash", () => {
   });
 });
 
-describe("waitingItems", () => {
-  it("lists recorded decisions oldest first, then what is on screen", () => {
-    const sessions = [
-      session({ session_id: "late", decisions: [decision("d2", "2026-11-26T09:00:00Z")] }),
-      session({ session_id: "early", decisions: [decision("d1", "2026-11-26T08:00:00Z")] }),
-      session({
-        session_id: "screen",
-        status: "waiting",
-        waiting_for: "input needed",
-        preview: preview("AskUserQuestion"),
-        prompt,
-      }),
-    ];
-    expect(waitingItems(sessions).map((item) => [item.key, item.kind])).toEqual([
-      ["d1", "decision"],
-      ["d2", "decision"],
-      ["screen:screen", "question"],
-    ]);
-  });
-
-  it("describes an on-screen question by its prompt and options", () => {
-    const [item] = waitingItems([
-      session({ status: "waiting", preview: preview("AskUserQuestion"), prompt }),
-    ]);
-    expect([item.title, item.detail]).toEqual(["Which hub?", "Relay · mc"]);
-  });
-
-  it("names the tool a permission prompt waits on", () => {
-    const [item] = waitingItems([
-      session({
-        status: "waiting",
-        waiting_for: "permission prompt",
-        preview: preview("Bash", "", "\nrm -rf build\nmore"),
-      }),
-    ]);
-    expect([item.kind, item.title, item.detail]).toEqual(["permission", "Bash: rm -rf build", "rm -rf build"]);
-  });
-
-  it("falls back when a permission prompt has no preview", () => {
-    const [item] = waitingItems([session({ status: "waiting", waiting_for: "permission prompt" })]);
-    expect([item.title, item.detail]).toEqual(["A tool call waits for approval", ""]);
-  });
-
-  it("falls back when an on-screen question has no parsed prompt", () => {
-    const [item] = waitingItems([session({ status: "waiting", preview: preview("AskUserQuestion") })]);
-    expect([item.title, item.detail]).toEqual(["A question is on screen", ""]);
-  });
-
-  it("labels any other wait by what the session waits for", () => {
-    const [item] = waitingItems([session({ status: "waiting", waiting_for: "input needed" })]);
-    expect([item.kind, item.title]).toEqual(["input", "input needed"]);
-  });
-
-  it("does not list a waiting session twice when its question is recorded", () => {
-    const items = waitingItems([
-      session({ status: "waiting", decisions: [decision("d1", "2026-11-26T08:00:00Z")] }),
-    ]);
-    expect(items.map((item) => item.kind)).toEqual(["decision"]);
-  });
-
-  it("names a decision without a header", () => {
-    const [item] = waitingItems([session({ decisions: [{ ...decision("d1", ""), header: "" }] })]);
-    expect(item.title).toBe("Decision");
-  });
-
-  it("skips sessions that are not waiting", () => {
-    expect(waitingItems([session({ status: "busy", group: "working" })])).toEqual([]);
+describe("waitsNow", () => {
+  it.each([
+    ["a session that needs you", waiting("s1"), true],
+    ["an idle session holding an old decision", session({ decisions: [decision("d1", "2026-11-26T08:00:00Z")] }), false],
+    ["a working session", session({ status: "busy", group: "working" }), false],
+  ])("%s → %s", (_, each, expected) => {
+    expect(waitsNow(each)).toBe(expected);
   });
 });
 
-describe("countMarks", () => {
-  it("counts each status mark", () => {
+describe("waitingSessions", () => {
+  it("keeps only sessions that wait now, the longest-asked first", () => {
     const sessions = [
-      session({ group: "needs-you", status: "waiting" }),
-      session({ group: "working", status: "busy" }),
-      session({ group: "working", status: "busy" }),
-      session({ group: "done", status: "idle" }),
-      session({ group: "done", status: "done" }),
+      waiting("screen"),
+      waiting("late", [decision("d2", "2026-11-26T09:00:00Z")]),
+      session({ session_id: "stale", decisions: [decision("d0", "2026-11-25T08:00:00Z")] }),
+      waiting("early", [decision("d3", "2026-11-26T10:00:00Z"), decision("d1", "2026-11-26T08:00:00Z")]),
     ];
-    expect(countMarks(sessions)).toEqual({ blocked: 1, working: 2, done: 1, idle: 1 });
+    expect(waitingSessions(sessions).map((each) => each.session_id)).toEqual(["early", "late", "screen"]);
+  });
+
+  it("is empty when nothing waits", () => {
+    expect(waitingSessions([session({ status: "busy", group: "working" })])).toEqual([]);
+  });
+});
+
+describe("filters", () => {
+  const blocked = session({
+    session_id: "b",
+    status: "waiting",
+    group: "needs-you",
+    workspace: makeWorkspace({ project: "tt-pos" }),
+  });
+  const working = session({ session_id: "w", status: "busy", group: "working", workspace: makeWorkspace({ project: "KB" }) });
+  const idle = session({ session_id: "i", status: "idle", group: "done", workspace: makeWorkspace({ project: "KB" }) });
+  const done = session({ session_id: "d", status: "done", group: "done", workspace: makeWorkspace({ project: "tt-pos" }) });
+  const all = [blocked, working, idle, done];
+
+  it.each([
+    ["active", ["b", "w"]],
+    ["blocked", ["b"]],
+    ["working", ["w"]],
+    ["idle", ["i"]],
+    ["done", ["d"]],
+    ["all", ["b", "w", "i", "d"]],
+  ] as const)("state %s keeps %j", (state, expected) => {
+    expect(all.filter((each) => inState(each, state)).map((each) => each.session_id)).toEqual(expected);
+  });
+
+  it.each([
+    [ALL_PROJECTS, ["b", "w", "i", "d"]],
+    ["KB", ["w", "i"]],
+  ])("project %j keeps %j", (project, expected) => {
+    expect(all.filter((each) => inProject(each, project)).map((each) => each.session_id)).toEqual(expected);
+  });
+
+  it("counts each state within the chosen project", () => {
+    expect(stateCounts(all, "tt-pos")).toEqual({ active: 1, blocked: 1, working: 0, idle: 0, done: 1, all: 2 });
+  });
+
+  it("counts each project within the chosen state, by name", () => {
+    expect(projectCounts(all, "all")).toEqual([
+      ["KB", 2],
+      ["tt-pos", 2],
+    ]);
+  });
+
+  it("names a session without a project by its folder", () => {
+    expect(projectOf(session({ cwd: "/tmp/x", workspace: makeWorkspace({ project: "" }) }))).toBe("/tmp/x");
   });
 });
 

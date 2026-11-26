@@ -240,9 +240,13 @@
     saveAfterAnswer(next);
   }
 
-  function answered(sessionId: string): void {
+  function markSent(sessionId: string): void {
     const session = sessions.find((each) => each.session_id === sessionId);
     if (session) sent = { ...sent, [sessionId]: { key: questionKey(session), at: Date.now() } };
+  }
+
+  function answered(sessionId: string): void {
+    markSent(sessionId);
     if (afterAnswer !== "next") return;
     const next = nextQuestion(sessions, sessionId, sent, Date.now());
     if (next) select(next);
@@ -413,7 +417,15 @@
         {/if}
       {:else if overview}
         {#if snapshot}
-          <Overview {sessions} {now} onselect={select} />
+          <Overview
+            {sessions}
+            {now}
+            {pending}
+            {run}
+            ackOf={(session) => awaitingAck(session, sent)?.at ?? null}
+            onanswered={markSent}
+            onselect={select}
+          />
         {:else}
           <p class="calm">Reading sessions…</p>
         {/if}
