@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   ALL_PROJECTS,
   byUrgency,
+  canAsk,
   inProject,
   inState,
   isOverviewHash,
@@ -57,6 +58,16 @@ describe("waitsNow", () => {
     ["a working session", session({ status: "busy", group: "working" }), false],
   ])("%s → %s", (_, each, expected) => {
     expect(waitsNow(each)).toBe(expected);
+  });
+});
+
+describe("canAsk", () => {
+  it.each([
+    ["an idle session in a pane", session({ status: "idle", pane_id: "w1:p1" }), true],
+    ["an idle session outside Herdr", session({ status: "idle", pane_id: "" }), false],
+    ["a busy session", session({ status: "busy", pane_id: "w1:p1" }), false],
+  ])("%s → %s", (_, each, expected) => {
+    expect(canAsk(each)).toBe(expected);
   });
 });
 

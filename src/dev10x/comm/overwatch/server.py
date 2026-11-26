@@ -893,17 +893,13 @@ class OverwatchHandler(BaseHTTPRequestHandler):
         text = str(body.get("text", "")).strip()
         if not text:
             raise RequestError(status=HTTPStatus.BAD_REQUEST, message="The reply is empty.")
-        deliver_relay(
-            bus_root=self.app.bus_root,
-            relay_mailbox=self.app.relay_mailbox,
-            session_name=view.name,
-            session_id=view.session_id,
-            decision_id=f"{view.session_id[:8]}-reply",
-            answer=text,
-            confirmed_by=CONFIRMED_BY,
-            log_path=self.app.log_path,
+        channel = self._deliver(
+            view=view,
+            message_id=f"{view.session_id[:8]}-reply",
+            text=text,
+            action="reply",
         )
-        self._ok()
+        self._ok(channel=channel)
 
     def _known_project(self, *, root: str) -> Project:
         with self.app.changed:
@@ -1166,7 +1162,7 @@ class OverwatchHandler(BaseHTTPRequestHandler):
             )
         return view
 
-    def _deliver_artifact(
+    def _deliver(
         self,
         *,
         view: SessionView,
@@ -1227,7 +1223,7 @@ class OverwatchHandler(BaseHTTPRequestHandler):
                 raise RequestError(status=HTTPStatus.CONFLICT, message="Already sent.")
             event_id = new_event_id()
             label = str(control["label"])
-            channel = self._deliver_artifact(
+            channel = self._deliver(
                 view=view,
                 message_id=event_id,
                 text=artifact_event_message(
@@ -1267,7 +1263,7 @@ class OverwatchHandler(BaseHTTPRequestHandler):
         path = str(store.document_path(artifact_id=artifact_id))
         event_id = new_event_id()
         with self.app.artifact_lock:
-            channel = self._deliver_artifact(
+            channel = self._deliver(
                 view=view,
                 message_id=event_id,
                 text=artifact_share_message(

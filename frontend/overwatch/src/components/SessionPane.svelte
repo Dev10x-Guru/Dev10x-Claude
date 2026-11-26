@@ -7,6 +7,7 @@
   import { statusLinks } from "../lib/links";
   import { SESSION_MIME, carriesSession, droppedPeer } from "../lib/drag";
   import { pinned } from "../lib/tail";
+  import { canAsk } from "../lib/overview";
   import { markOf } from "../lib/tree";
   import type { AfterAnswer } from "../lib/prefs";
   import type { ConversationEntry, Session, View } from "../lib/types";
@@ -259,7 +260,17 @@
       placeholder="Message {displayName(session)}. Enter sends through the relay, Shift+Enter adds a line."
       disabled={pending}
     ></textarea>
-    <button type="submit" disabled={pending || !reply.trim()}>Send</button>
+    <div class="sends">
+      <button type="submit" disabled={pending || !reply.trim()}>Send</button>
+      <button
+        type="button"
+        class="ask"
+        title={canAsk(session) ? "Send /dev10x:ask so the session asks its open questions here" : "Ask once the session is idle"}
+        disabled={pending || !canAsk(session)}
+        onclick={() => run("/command", { session_id: session.session_id, command: "ask" }, `Sent /dev10x:ask to ${displayName(session)}`)}
+        >Ask</button
+      >
+    </div>
   </form>
 
   {#if session.status_line_ansi}
@@ -548,6 +559,17 @@
   .chat button:disabled {
     opacity: 0.35;
     cursor: default;
+  }
+
+  .sends {
+    display: flex;
+    gap: var(--space-2);
+  }
+
+  .chat button.ask {
+    background: transparent;
+    color: var(--ink);
+    box-shadow: inset 0 0 0 1px var(--rule-strong);
   }
 
   .visually-hidden {
