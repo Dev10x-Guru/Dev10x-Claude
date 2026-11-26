@@ -27,10 +27,20 @@
     onanswered: () => void;
     otherQuestions: number;
     ackSince: number | null;
+    showAfter?: boolean;
   }
 
-  let { session, pending, run, afterAnswer, onafteranswer, onanswered, otherQuestions, ackSince }: Props =
-    $props();
+  let {
+    session,
+    pending,
+    run,
+    afterAnswer,
+    onafteranswer,
+    onanswered,
+    otherQuestions,
+    ackSince,
+    showAfter = true,
+  }: Props = $props();
 
   const AFTER_CHOICES: [AfterAnswer, string][] = [
     ["stay", "Stay here"],
@@ -124,23 +134,25 @@
 <section class="dock" aria-label="Answer {displayName(session)}" in:fly={{ y: 10, duration: 260, easing: cubicOut }}>
   <div class="top">
     <p class="waiting"><span aria-hidden="true">◆</span> {waitingLabel(session)}</p>
-    <div class="after" role="radiogroup" aria-label="After you answer">
-      <span class="after-label">After answering</span>
-      {#each AFTER_CHOICES as [choice, label] (choice)}
-        <button
-          type="button"
-          role="radio"
-          aria-checked={afterAnswer === choice}
-          class={["after-choice", { on: afterAnswer === choice }]}
-          title={choice === "next"
-            ? "Once this session's question is done, open the next session that is asking one"
-            : "Keep this session open after you answer"}
-          onclick={() => onafteranswer(choice)}
-        >
-          {label}{#if choice === "next" && otherQuestions}<span class="count">{otherQuestions}</span>{/if}
-        </button>
-      {/each}
-    </div>
+    {#if showAfter}
+      <div class="after" role="radiogroup" aria-label="After you answer">
+        <span class="after-label">After answering</span>
+        {#each AFTER_CHOICES as [choice, label] (choice)}
+          <button
+            type="button"
+            role="radio"
+            aria-checked={afterAnswer === choice}
+            class={["after-choice", { on: afterAnswer === choice }]}
+            title={choice === "next"
+              ? "Once this session's question is done, open the next session that is asking one"
+              : "Keep this session open after you answer"}
+            onclick={() => onafteranswer(choice)}
+          >
+            {label}{#if choice === "next" && otherQuestions}<span class="count">{otherQuestions}</span>{/if}
+          </button>
+        {/each}
+      </div>
+    {/if}
   </div>
 
   {#if ackSince !== null}

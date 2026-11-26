@@ -1,23 +1,10 @@
-import { displayName, waitingLabel } from "./format";
+import { displayName } from "./format";
 import { markOf, type Mark } from "./tree";
 import type { Session } from "./types";
 
 export const OVERVIEW_HASH = "#overview";
 
-const QUESTION_TOOL = "AskUserQuestion";
-const PERMISSION = "permission prompt";
 const RANK: Record<Mark, number> = { blocked: 0, working: 1, done: 2, idle: 3 };
-
-export type WaitKind = "decision" | "question" | "permission" | "input";
-
-export interface Waiting {
-  key: string;
-  session: Session;
-  kind: WaitKind;
-  title: string;
-  detail: string;
-  since: string;
-}
 
 export interface Progress {
   done: number;
@@ -25,61 +12,65 @@ export interface Progress {
   current: string;
 }
 
+export type StateFilter = "active" | Mark | "all";
+
+export const STATE_FILTERS: [StateFilter, string][] = [
+  ["active", "Active"],
+  ["blocked", "Needs you"],
+  ["working", "Working"],
+  ["idle", "Idle"],
+  ["done", "Done"],
+  ["all", "All"],
+];
+
+export const ALL_PROJECTS = "";
+
+export function projectOf(session: Session): string {
+  return session.workspace.project || session.cwd;
+}
+
+export function inState(session: Session, state: StateFilter): boolean {
+  const mark = markOf(session);
+  if (state === "all") return true;
+  if (state === "active") return mark === "blocked" || mark === "working";
+  return mark === state;
+}
+
+export function inProject(session: Session, project: string): boolean {
+  return project === ALL_PROJECTS || projectOf(session) === project;
+}
+
+export function stateCounts(sessions: Session[], project: string): Record<StateFilter, number> {
+  const scoped = sessions.filter((session) => inProject(session, project));
+  return Object.fromEntries(
+    STATE_FILTERS.map(([state]) => [state, scoped.filter((session) => inState(session, state)).length]),
+  ) as Record<StateFilter, number>;
+}
+
+export function projectCounts(sessions: Session[], state: StateFilter): [string, number][] {
+  const counts = new Map<string, number>();
+  for (const session of sessions.filter((each) => inState(each, state))) {
+    counts.set(projectOf(session), (counts.get(projectOf(session)) ?? 0) + 1);
+  }
+  return [...counts].sort(([a], [b]) => a.localeCompare(b));
+}
+
 export function isOverviewHash(hash: string): boolean {
   return hash === "" || hash === "#" || hash === OVERVIEW_HASH;
 }
 
-function firstLine(text: string): string {
-  return text.split("\n").find((line) => line.trim())?.trim() ?? "";
+export function waitsNow(session: Session): boolean {
+  return session.group === "needs-you";
 }
 
-function onScreen(session: Session): Waiting | null {
-  if (session.status !== "waiting" || session.decisions.length) return null;
-  const base = { key: `screen:${session.session_id}`, session, since: "" };
-  const prompt = session.prompt;
-  const preview = session.preview;
-  if (preview?.tool === QUESTION_TOOL) {
-    return {
-      ...base,
-      kind: "question",
-      title: prompt?.question || "A question is on screen",
-      detail: prompt?.options.map((option) => option.label).join(" · ") ?? "",
-    };
-  }
-  if (session.waiting_for === PERMISSION) {
-    return {
-      ...base,
-      kind: "permission",
-      title: preview ? `${preview.tool}: ${preview.title || firstLine(preview.body)}` : "A tool call waits for approval",
-      detail: preview ? firstLine(preview.body) : "",
-    };
-  }
-  return { ...base, kind: "input", title: waitingLabel(session), detail: "" };
+function askedAt(session: Session): string {
+  return session.decisions.map((decision) => decision.created).sort()[0] ?? "";
 }
 
-export function waitingItems(sessions: Session[]): Waiting[] {
-  const recorded = sessions
-    .flatMap((session) =>
-      session.decisions.map(
-        (decision): Waiting => ({
-          key: decision.decision_id,
-          session,
-          kind: "decision",
-          title: decision.header || "Decision",
-          detail: decision.question,
-          since: decision.created,
-        }),
-      ),
-    )
-    .sort((a, b) => a.since.localeCompare(b.since));
-  const screens = sessions.flatMap((session) => onScreen(session) ?? []);
-  return [...recorded, ...screens];
-}
-
-export function countMarks(sessions: Session[]): Record<Mark, number> {
-  const counts: Record<Mark, number> = { blocked: 0, working: 0, done: 0, idle: 0 };
-  for (const session of sessions) counts[markOf(session)] += 1;
-  return counts;
+export function waitingSessions(sessions: Session[]): Session[] {
+  const waiting = sessions.filter(waitsNow);
+  const dated = waiting.filter((session) => askedAt(session)).sort((a, b) => askedAt(a).localeCompare(askedAt(b)));
+  return [...dated, ...waiting.filter((session) => !askedAt(session))];
 }
 
 export function byUrgency(sessions: Session[]): Session[] {

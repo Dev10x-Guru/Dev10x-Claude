@@ -1,52 +1,93 @@
 <script lang="ts">
+  import AnswerDock from "./AnswerDock.svelte";
   import StatusMark from "./StatusMark.svelte";
-  import { ago, displayName, waitingLabel } from "../lib/format";
-  import { byUrgency, countMarks, lastWord, progress, waitingItems, type WaitKind } from "../lib/overview";
+  import { ago, displayName } from "../lib/format";
+  import {
+    ALL_PROJECTS,
+    STATE_FILTERS,
+    byUrgency,
+    inProject,
+    inState,
+    lastWord,
+    progress,
+    projectCounts,
+    stateCounts,
+    waitingSessions,
+    type StateFilter,
+  } from "../lib/overview";
   import { markOf } from "../lib/tree";
   import type { Session } from "../lib/types";
 
   interface Props {
     sessions: Session[];
     now: number;
+    pending: boolean;
+    run: (path: string, body: Record<string, unknown>, what: string) => Promise<boolean>;
+    ackOf: (session: Session) => number | null;
+    onanswered: (sessionId: string) => void;
     onselect: (sessionId: string) => void;
   }
 
-  let { sessions, now, onselect }: Props = $props();
+  let { sessions, now, pending, run, ackOf, onanswered, onselect }: Props = $props();
 
-  const KINDS: Record<WaitKind, string> = {
-    decision: "decision",
-    question: "question",
-    permission: "approve",
-    input: "input",
-  };
+  let shown = $state<StateFilter>("active");
+  let project = $state(ALL_PROJECTS);
 
-  const counts = $derived(countMarks(sessions));
-  const waiting = $derived(waitingItems(sessions));
-  const ordered = $derived(byUrgency(sessions));
-  const active = $derived(ordered.filter((session) => ["blocked", "working"].includes(markOf(session))));
-  const resting = $derived(ordered.filter((session) => !["blocked", "working"].includes(markOf(session))));
+  const states = $derived(stateCounts(sessions, project));
+  const projects = $derived(projectCounts(sessions, shown));
+  const showsAsks = $derived(shown === "active" || shown === "blocked" || shown === "all");
+  const asking = $derived(
+    showsAsks ? waitingSessions(sessions).filter((session) => inProject(session, project)) : [],
+  );
+  const tiles = $derived(
+    byUrgency(sessions).filter(
+      (session) => markOf(session) !== "blocked" && inState(session, shown) && inProject(session, project),
+    ),
+  );
 </script>
 
-{#snippet panel(session: Session)}
-  {@const mark = markOf(session)}
+{#snippet where(session: Session)}
+  <span class="where">
+    {session.workspace.project}{#if session.workspace.branch}<span class="branch"> · {session.workspace.branch}</span>{/if}
+  </span>
+{/snippet}
+
+{#snippet refs(session: Session)}
   {@const ws = session.workspace}
+  {#if ws.issue || ws.pr}
+    <span class="refs">
+      {#if ws.issue}
+        {#if ws.issue_url}
+          <a href={ws.issue_url} target="_blank" rel="noreferrer" title="Open issue {ws.issue}">{ws.issue}</a>
+        {:else}
+          <span>{ws.issue}</span>
+        {/if}
+      {/if}
+      {#if ws.pr}
+        {#if ws.pr_url}
+          <a href={ws.pr_url} target="_blank" rel="noreferrer" title="Open pull request #{ws.pr}">PR #{ws.pr}</a>
+        {:else}
+          <span>PR #{ws.pr}</span>
+        {/if}
+      {/if}
+    </span>
+  {/if}
+{/snippet}
+
+{#snippet tile(session: Session)}
+  {@const mark = markOf(session)}
   {@const tasks = progress(session)}
   {@const said = lastWord(session)}
-  <li>
-    <button type="button" class={["panel", mark]} onclick={() => onselect(session.session_id)}>
-      <span class="panel-head">
+  <li class={["tile", mark]}>
+    <button type="button" class="open-tile" onclick={() => onselect(session.session_id)}>
+      <span class="tile-head">
         <StatusMark {mark} />
-        <span class="panel-name">{displayName(session)}</span>
+        <span class="name">{displayName(session)}</span>
         {#if session.recap?.last_said_at}
           <span class="when">{ago(session.recap.last_said_at, now)}</span>
         {/if}
       </span>
-      <span class="where">
-        {ws.project}{#if ws.branch}<span class="branch"> · {ws.branch}</span>{/if}
-      </span>
-      {#if mark === "blocked"}
-        <span class="waits">Waiting for {waitingLabel(session)}</span>
-      {/if}
+      {@render where(session)}
       {#if tasks}
         <span class="progress">
           <span class="bar" aria-hidden="true">
@@ -56,93 +97,93 @@
           {#if tasks.current}<span class="current">{tasks.current}</span>{/if}
         </span>
       {/if}
-      {#if said}
-        <span class="said">{said}</span>
-      {/if}
-      <span class="badges">
-        {#if session.decisions.length}
-          <span class="badge ask">{session.decisions.length} {session.decisions.length === 1 ? "decision" : "decisions"}</span>
-        {/if}
-        {#if session.preview && session.status === "waiting"}
-          <span class="badge ask">{session.preview.tool} waiting</span>
-        {/if}
-        {#if ws.issue}<span class="badge">{ws.issue}</span>{/if}
-        {#if ws.pr}<span class="badge">PR #{ws.pr}</span>{/if}
-      </span>
+      {#if said}<span class="said">{said}</span>{/if}
     </button>
+    {@render refs(session)}
   </li>
 {/snippet}
 
 <section class="overview" aria-label="Overview of every session">
-  <header class="top">
-    <h1>Overview</h1>
-    <ul class="tiles">
-      <li class={["tile", "blocked", { lit: counts.blocked }]}>
-        <span class="n">{counts.blocked}</span><span class="label">need you</span>
-      </li>
-      <li class="tile">
-        <span class="n">{waiting.length}</span><span class="label">decisions waiting</span>
-      </li>
-      <li class="tile working">
-        <span class="n">{counts.working}</span><span class="label">working</span>
-      </li>
-      <li class="tile">
-        <span class="n">{counts.done + counts.idle}</span><span class="label">idle or done</span>
-      </li>
-    </ul>
-  </header>
+  <div class="filters">
+    <div class="chips" role="radiogroup" aria-label="Filter by state">
+      {#each STATE_FILTERS as [value, label] (value)}
+        <button
+          type="button"
+          role="radio"
+          aria-checked={shown === value}
+          class={["chip", value, { on: shown === value }]}
+          onclick={() => (shown = value)}
+        >
+          {label} <span class="count">{states[value]}</span>
+        </button>
+      {/each}
+    </div>
+    <div class="chips" role="radiogroup" aria-label="Filter by project">
+      <button
+        type="button"
+        role="radio"
+        aria-checked={project === ALL_PROJECTS}
+        class={["chip", { on: project === ALL_PROJECTS }]}
+        onclick={() => (project = ALL_PROJECTS)}
+      >
+        All projects
+      </button>
+      {#each projects as [name, count] (name)}
+        <button
+          type="button"
+          role="radio"
+          aria-checked={project === name}
+          class={["chip", { on: project === name }]}
+          onclick={() => (project = name)}
+        >
+          {name} <span class="count">{count}</span>
+        </button>
+      {/each}
+    </div>
+  </div>
 
-  <section class="block" aria-label="Decisions waiting">
-    <h2>Waiting on you <span class="count">{waiting.length}</span></h2>
-    {#if waiting.length}
-      <ol class="queue">
-        {#each waiting as item (item.key)}
-          <li>
-            <button type="button" class="ask-row" onclick={() => onselect(item.session.session_id)}>
-              <span class={["kind", item.kind]}>{KINDS[item.kind]}</span>
-              <span class="ask-text">
-                <span class="ask-title">{item.title}</span>
-                {#if item.detail}<span class="ask-detail">{item.detail}</span>{/if}
-              </span>
-              <span class="ask-who">
-                {displayName(item.session)}
-                {#if item.since}<span class="when">{ago(item.since, now)}</span>{/if}
-              </span>
-            </button>
+  {#if asking.length}
+    <section class="block" aria-label="Waiting on you">
+      <h2>Waiting on you <span class="count">{asking.length}</span></h2>
+      <ol class="asks">
+        {#each asking as session (session.session_id)}
+          {@const tasks = progress(session)}
+          <li class="ask">
+            <div class="ask-head">
+              <StatusMark mark="blocked" />
+              <span class="name">{displayName(session)}</span>
+              {@render where(session)}
+              {#if tasks}<span class="tally">{tasks.done}/{tasks.total} tasks</span>{/if}
+              {@render refs(session)}
+              <button type="button" class="open" onclick={() => onselect(session.session_id)}>Open session</button>
+            </div>
+            <AnswerDock
+              {session}
+              {pending}
+              {run}
+              afterAnswer="stay"
+              onafteranswer={() => {}}
+              onanswered={() => onanswered(session.session_id)}
+              otherQuestions={0}
+              ackSince={ackOf(session)}
+              showAfter={false}
+            />
           </li>
         {/each}
       </ol>
-    {:else}
-      <p class="quiet">Nothing waits for you. Sessions that ask a question or need a tool approved show up here.</p>
-    {/if}
-  </section>
-
-  <section class="block" aria-label="Active sessions">
-    <h2>Active <span class="count">{active.length}</span></h2>
-    {#if active.length}
-      <ul class="panels">
-        {#each active as session (session.session_id)}
-          {@render panel(session)}
-        {/each}
-      </ul>
-    {:else}
-      <p class="quiet">No session is working or waiting right now.</p>
-    {/if}
-  </section>
-
-  {#if resting.length}
-    <details class="block resting">
-      <summary><span class="heading">Idle or done <span class="count">{resting.length}</span></span></summary>
-      <ul class="panels">
-        {#each resting as session (session.session_id)}
-          {@render panel(session)}
-        {/each}
-      </ul>
-    </details>
+    </section>
   {/if}
 
-  {#if !sessions.length}
-    <p class="quiet">No sessions are running. Each one appears here the moment it starts.</p>
+  {#if tiles.length}
+    <ul class="tiles" aria-label="Sessions">
+      {#each tiles as session (session.session_id)}
+        {@render tile(session)}
+      {/each}
+    </ul>
+  {:else if !asking.length}
+    <p class="quiet">
+      {sessions.length ? "No session matches these filters." : "No sessions are running. Each one appears here the moment it starts."}
+    </p>
   {/if}
 </section>
 
@@ -150,45 +191,12 @@
   .overview {
     height: 100%;
     overflow-y: auto;
-    padding: var(--space-6) var(--space-6) var(--space-8);
+    padding: var(--space-4) var(--space-6) var(--space-8);
     scrollbar-width: thin;
   }
 
-  h1 {
-    margin: 0;
-    font-family: var(--font-display);
-    font-size: var(--step-3);
-    font-weight: 700;
-    letter-spacing: -0.02em;
-  }
-
-  h2,
-  .heading {
-    display: inline-flex;
-    align-items: baseline;
-    gap: var(--space-2);
-    margin: 0 0 var(--space-3);
-    font-family: var(--font-display);
-    font-size: 0.78rem;
-    font-weight: 650;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    color: var(--ink-soft);
-  }
-
-  .count,
-  .n,
-  .tally,
-  .when {
-    font-variant-numeric: tabular-nums;
-  }
-
-  .count {
-    color: var(--ink-faint);
-  }
-
-  ul,
-  ol {
+  ol,
+  ul {
     margin: 0;
     padding: 0;
     list-style: none;
@@ -201,204 +209,120 @@
     cursor: pointer;
   }
 
+  .count,
+  .tally,
+  .when {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .count {
+    color: var(--ink-faint);
+  }
+
   .quiet {
     margin: 0;
     color: var(--ink-soft);
     font-size: var(--step--1);
   }
 
-  .top {
-    margin-bottom: var(--space-6);
-  }
-
-  .tiles {
+  .filters {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(8rem, 1fr));
-    gap: var(--space-3);
-    margin-top: var(--space-4);
+    gap: var(--space-2);
+    margin-bottom: var(--space-4);
   }
 
-  .tile {
+  .chips {
     display: flex;
-    flex-direction: column;
-    gap: 0.1rem;
-    padding: var(--space-3) var(--space-4);
-    border: 1px solid var(--rule);
-    border-radius: 4px;
-    background: var(--paper-sunk);
+    flex-wrap: wrap;
+    gap: var(--space-1);
   }
 
-  .tile .n {
-    font-family: var(--font-display);
-    font-size: var(--step-3);
-    font-weight: 700;
-    line-height: 1;
-  }
-
-  .tile .label {
+  .chip {
+    padding: 0.15rem 0.6rem;
+    background: transparent;
+    border: 1px solid var(--rule-strong);
+    border-radius: 999px;
     color: var(--ink-soft);
     font-size: var(--step--1);
+    font-weight: 600;
+    transition:
+      background 140ms var(--ease-out),
+      border-color 140ms var(--ease-out);
   }
 
-  .tile.blocked.lit {
+  .chip:hover {
+    border-color: var(--ink);
+    color: var(--ink);
+  }
+
+  .chip.on {
+    background: var(--ink);
+    border-color: var(--ink);
+    color: var(--paper);
+  }
+
+  .chip.on .count {
+    color: inherit;
+    opacity: 0.7;
+  }
+
+  .chip.blocked:not(.on) {
     border-color: var(--amber);
-    background: var(--amber-wash);
-  }
-
-  .tile.blocked.lit .n {
     color: var(--amber-ink);
   }
 
-  .tile.working .n {
-    color: var(--working);
+  h2 {
+    display: inline-flex;
+    align-items: baseline;
+    gap: var(--space-2);
+    margin: 0 0 var(--space-2);
+    font-family: var(--font-display);
+    font-size: 0.78rem;
+    font-weight: 650;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--ink-soft);
   }
 
   .block {
-    margin-bottom: var(--space-8);
+    margin-bottom: var(--space-6);
   }
 
-  .resting summary {
-    cursor: pointer;
-    list-style: none;
-  }
-
-  .resting summary::-webkit-details-marker {
-    display: none;
-  }
-
-  .resting summary .heading::before {
-    content: "▸";
-    color: var(--ink-faint);
-  }
-
-  .resting[open] summary .heading::before {
-    content: "▾";
-  }
-
-  .queue {
-    border-top: 1px solid var(--rule);
-  }
-
-  .ask-row {
+  .asks {
     display: grid;
-    grid-template-columns: 5.5rem minmax(0, 1fr) auto;
-    align-items: baseline;
     gap: var(--space-3);
-    width: 100%;
-    padding: var(--space-3) var(--space-2);
+  }
+
+  .ask {
+    border: 1px solid var(--amber);
+    border-radius: 4px;
+    overflow: hidden;
+  }
+
+  .ask-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-1) var(--space-3);
+    padding: var(--space-2) var(--space-4);
+    background: var(--paper);
+    border-bottom: 1px solid var(--amber);
+  }
+
+  .open {
+    margin-left: auto;
+    padding: 0;
     background: none;
     border: none;
-    border-bottom: 1px solid var(--rule);
-    transition: background 140ms var(--ease-out);
-  }
-
-  .ask-row:hover,
-  .ask-row:focus-visible {
-    background: var(--paper-sunk);
-  }
-
-  .ask-row:focus-visible,
-  .panel:focus-visible {
-    outline: 2px solid var(--focus);
-    outline-offset: 2px;
-  }
-
-  .kind {
-    justify-self: start;
-    padding: 0.05rem 0.4rem;
-    border-radius: 2px;
-    background: var(--amber-wash);
-    color: var(--amber-ink);
-    font-size: 0.68rem;
-    font-weight: 650;
-    letter-spacing: 0.04em;
-    text-transform: uppercase;
-  }
-
-  .kind.permission {
-    background: color-mix(in oklch, var(--danger) 12%, transparent);
-    color: var(--danger);
-  }
-
-  .kind.input {
-    background: var(--paper-sunk);
-    color: var(--ink-soft);
-  }
-
-  .ask-text {
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-  }
-
-  .ask-title {
-    font-weight: 650;
-    overflow-wrap: anywhere;
-  }
-
-  .ask-detail {
-    color: var(--ink-soft);
+    color: var(--ink);
     font-size: var(--step--1);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    font-weight: 600;
+    text-decoration: underline;
+    text-decoration-color: var(--amber);
+    text-underline-offset: 3px;
   }
 
-  .ask-who {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-end;
-    color: var(--ink-soft);
-    font-size: var(--step--1);
-    white-space: nowrap;
-  }
-
-  .when {
-    color: var(--ink-faint);
-    font-size: 0.72rem;
-  }
-
-  .panels {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(17rem, 1fr));
-    gap: var(--space-3);
-  }
-
-  .panel {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
-    width: 100%;
-    height: 100%;
-    padding: var(--space-3) var(--space-4);
-    background: var(--paper);
-    border: 1px solid var(--rule);
-    border-left: 3px solid var(--rule-strong);
-    border-radius: 4px;
-    transition: border-color 140ms var(--ease-out), background 140ms var(--ease-out);
-  }
-
-  .panel:hover,
-  .panel:focus-visible {
-    background: var(--paper-sunk);
-  }
-
-  .panel.blocked {
-    border-left-color: var(--amber);
-  }
-
-  .panel.working {
-    border-left-color: var(--working);
-  }
-
-  .panel-head {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-  }
-
-  .panel-name {
-    flex: 1;
+  .name {
     min-width: 0;
     font-family: var(--font-display);
     font-weight: 650;
@@ -408,6 +332,7 @@
   }
 
   .where {
+    min-width: 0;
     color: var(--ink-soft);
     font-size: 0.74rem;
     overflow: hidden;
@@ -419,10 +344,65 @@
     color: var(--ink-faint);
   }
 
-  .waits {
-    color: var(--amber-ink);
-    font-size: var(--step--1);
-    font-weight: 650;
+  .tally {
+    color: var(--ink-soft);
+    font-size: 0.74rem;
+  }
+
+  .when {
+    color: var(--ink-faint);
+    font-size: 0.72rem;
+  }
+
+  .tiles {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(16rem, 1fr));
+    gap: var(--space-3);
+  }
+
+  .tile {
+    display: flex;
+    flex-direction: column;
+    background: var(--paper);
+    border: 1px solid var(--rule);
+    border-left: 3px solid var(--rule-strong);
+    border-radius: 4px;
+    transition: background 140ms var(--ease-out);
+  }
+
+  .tile:hover,
+  .tile:focus-within {
+    background: var(--paper-sunk);
+  }
+
+  .tile.working {
+    border-left-color: var(--working);
+  }
+
+  .open-tile {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    width: 100%;
+    padding: var(--space-3) var(--space-4) var(--space-2);
+    background: none;
+    border: none;
+  }
+
+  .open-tile:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
+  }
+
+  .tile-head {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+  }
+
+  .tile-head .name {
+    flex: 1;
   }
 
   .progress {
@@ -446,17 +426,8 @@
     background: var(--working);
   }
 
-  .blocked .fill {
-    background: var(--amber);
-  }
-
-  .tally {
-    color: var(--ink-soft);
-  }
-
   .current {
     grid-column: 1 / -1;
-    color: var(--ink);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -473,46 +444,43 @@
     overflow-wrap: anywhere;
   }
 
-  .badges {
+  .refs {
     display: flex;
     flex-wrap: wrap;
     gap: var(--space-1);
-    margin-top: auto;
+    font-size: 0.7rem;
+    font-weight: 600;
   }
 
-  .badge {
+  .tile .refs {
+    padding: 0 var(--space-4) var(--space-3);
+  }
+
+  .refs > * {
     padding: 0 0.35rem;
     border: 1px solid var(--rule);
     border-radius: 2px;
     color: var(--ink-soft);
-    font-size: 0.68rem;
-    font-weight: 600;
   }
 
-  .badge.ask {
-    border-color: var(--amber);
-    background: var(--amber-wash);
-    color: var(--amber-ink);
+  .refs a {
+    color: var(--ink);
+    text-decoration: none;
   }
 
-  .badges:empty {
-    display: none;
+  .refs a:hover,
+  .refs a:focus-visible {
+    border-color: var(--ink);
+    text-decoration: underline;
   }
 
   @media (max-width: 48rem) {
     .overview {
-      padding: var(--space-4);
+      padding: var(--space-3) var(--space-4) var(--space-6);
     }
 
-    .ask-row {
-      grid-template-columns: minmax(0, 1fr);
-      gap: var(--space-1);
-    }
-
-    .ask-who {
-      flex-direction: row;
-      gap: var(--space-2);
-      align-items: baseline;
+    .open {
+      margin-left: 0;
     }
   }
 </style>
