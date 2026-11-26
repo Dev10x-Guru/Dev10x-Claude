@@ -107,6 +107,7 @@ def deliver_prompt(
 
 
 SESSION_COMMANDS = {
+    "ask": "/dev10x:ask",
     "reflect": "/dev10x-tasks:reflect",
     "wrap-up": "/dev10x-tasks:session-wrap-up",
 }
