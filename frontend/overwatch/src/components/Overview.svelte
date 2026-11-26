@@ -6,6 +6,7 @@
     ALL_PROJECTS,
     STATE_FILTERS,
     byUrgency,
+    canAsk,
     inProject,
     inState,
     lastWord,
@@ -99,7 +100,22 @@
       {/if}
       {#if said}<span class="said">{said}</span>{/if}
     </button>
-    {@render refs(session)}
+    {#if session.workspace.issue || session.workspace.pr || canAsk(session)}
+      <div class="tile-foot">
+        {@render refs(session)}
+        {#if canAsk(session)}
+          <button
+            type="button"
+            class="ask"
+            title="Send /dev10x:ask so {displayName(session)} asks its open questions here"
+            disabled={pending}
+            onclick={() =>
+              run("/command", { session_id: session.session_id, command: "ask" }, `Sent /dev10x:ask to ${displayName(session)}`)}
+            >Ask</button
+          >
+        {/if}
+      </div>
+    {/if}
   </li>
 {/snippet}
 
@@ -452,8 +468,35 @@
     font-weight: 600;
   }
 
-  .tile .refs {
+  .tile-foot {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
     padding: 0 var(--space-4) var(--space-3);
+  }
+
+  .ask {
+    margin-left: auto;
+    padding: 0.1rem 0.6rem;
+    background: transparent;
+    border: 1px solid var(--rule-strong);
+    border-radius: 3px;
+    font-size: 0.72rem;
+    font-weight: 650;
+  }
+
+  .ask:hover:not(:disabled) {
+    border-color: var(--ink);
+  }
+
+  .ask:disabled {
+    opacity: 0.5;
+    cursor: progress;
+  }
+
+  .ask:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
   }
 
   .refs > * {

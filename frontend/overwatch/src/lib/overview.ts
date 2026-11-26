@@ -59,6 +59,10 @@ export function isOverviewHash(hash: string): boolean {
   return hash === "" || hash === "#" || hash === OVERVIEW_HASH;
 }
 
+export function canAsk(session: Session): boolean {
+  return session.status === "idle" && Boolean(session.pane_id);
+}
+
 export function waitsNow(session: Session): boolean {
   return session.group === "needs-you";
 }

@@ -142,6 +142,11 @@ def keys() -> KeySender:
 
 
 @pytest.fixture
+def prompts() -> KeySender:
+    return KeySender()
+
+
+@pytest.fixture
 def panes() -> dict[str, str]:
     return dict(PANES)
 
@@ -157,7 +162,13 @@ def static_dir(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def app(tmp_path: Path, keys: KeySender, panes: dict[str, str], static_dir: Path) -> OverwatchApp:
+def app(
+    tmp_path: Path,
+    keys: KeySender,
+    prompts: KeySender,
+    panes: dict[str, str],
+    static_dir: Path,
+) -> OverwatchApp:
     supervisor = OverwatchApp(
         store=DecisionStore(path=tmp_path / "decisions.json"),
         bus_root=tmp_path / "bus",
@@ -167,6 +178,7 @@ def app(tmp_path: Path, keys: KeySender, panes: dict[str, str], static_dir: Path
         hook_token=HOOK_TOKEN,
         relay_mailbox=RELAY,
         key_sender=keys,
+        prompt_sender=prompts,
         pane_reader=lambda pane_id, lines=0, source="", ansi=False: panes[pane_id],
         preview_reader=lambda session_id: PREVIEWS.get(session_id),
         commands_reader=lambda session_id: COMMANDS.get(session_id, []),
@@ -1134,7 +1146,11 @@ class TestSessionCommand:
 
     @pytest.mark.parametrize(
         ("command", "sent"),
-        [("reflect", "/dev10x-tasks:reflect"), ("wrap-up", "/dev10x-tasks:session-wrap-up")],
+        [
+            ("ask", "/dev10x:ask"),
+            ("reflect", "/dev10x-tasks:reflect"),
+            ("wrap-up", "/dev10x-tasks:session-wrap-up"),
+        ],
     )
     def test_runs_a_known_command_in_an_idle_session(
         self, port: int, commander: Launcher, command: str, sent: str
@@ -1335,19 +1351,50 @@ class TestIntroduce:
 
 
 class TestReply:
-    def test_relays_text(self, port: int, app: OverwatchApp) -> None:
+    def test_types_into_an_idle_pane(
+        self, port: int, app: OverwatchApp, prompts: KeySender
+    ) -> None:
         response = call(
             port=port,
             method="POST",
             path="/reply",
             payload={"session_id": IDLE.session_id, "text": " Go with B "},
         )
+
+        assert (response.json(), prompts.calls, (app.bus_root / RELAY).exists()) == (
+            {"ok": True, "channel": "prompt"},
+            [{"pane_id": IDLE.pane_id, "text": "Go with B"}],
+            False,
+        )
+
+    def test_relays_to_a_waiting_session(
+        self, port: int, app: OverwatchApp, prompts: KeySender
+    ) -> None:
+        response = call(
+            port=port,
+            method="POST",
+            path="/reply",
+            payload={"session_id": WAITING.session_id, "text": "Go with B"},
+        )
         [message] = mailbox_unread(root=app.bus_root, name=RELAY)
 
-        assert (response.json(), read_message(message=message)[1].strip()) == (
-            {"ok": True},
-            "Answer from Janusz: Go with B",
+        assert (response.json(), read_message(message=message)[1].strip(), prompts.calls) == (
+            {"ok": True, "channel": "relay"},
+            "Go with B",
+            [],
         )
+
+    def test_failed_typing_is_a_bad_gateway(self, port: int, prompts: KeySender) -> None:
+        prompts.error = ProbeError("pane is gone")
+
+        response = call(
+            port=port,
+            method="POST",
+            path="/reply",
+            payload={"session_id": IDLE.session_id, "text": "hi"},
+        )
+
+        assert (response.status, response.json()) == (502, {"error": "pane is gone"})
 
     def test_empty_rejected(self, port: int) -> None:
         response = call(
