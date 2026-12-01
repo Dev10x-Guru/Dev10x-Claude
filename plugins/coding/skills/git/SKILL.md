@@ -274,7 +274,9 @@ needed (e.g., `trunk`), add a parallel set: `trunk-log`, `trunk-diff`,
 interactive and resolves the merge-base against the **local** `{base}`
 ref, so it is unusable by an unattended agent — it hangs without an
 editor, and a stale local ref makes it report success without moving
-HEAD (GH-964). Groom non-interactively with `rebase_groom`. To catch
+HEAD (GH-964). Groom non-interactively with `rebase_groom`, through
+`dev10x-coding:git-groom` so its Phase 0a keeps unsigned human-round
+fixups. To catch
 up with a base that moved, no alias applies: run `git fetch origin`,
 then `git rebase origin/<base>`, then assert
 `git merge-base --is-ancestor origin/<base> HEAD` exits 0.

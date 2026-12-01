@@ -26,7 +26,7 @@ import pytest
 from dev10x.core.skills.playbook import installed_plugin_roots, load_plugin_default
 from dev10x.core.subprocess_utils import get_plugin_root
 
-RESOLVED_SHA256 = "76600859d026879d80e4fd5997f330f529bade6359af7d72f9f738fa1ea7f0c6"
+RESOLVED_SHA256 = "209c88a9eb451c6cb7d5e33f823d78c5a87dd0a0b95fa986c335cc65ab6ad00e"
 VERSION_KEY = "version"
 
 DELTA_PLAY = "structured-spec"

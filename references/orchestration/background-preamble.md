@@ -98,7 +98,9 @@ Prefer:
   `develop` ref, so it hangs with no editor attached and can report
   success while HEAD never left stale ancestry (GH-964).
 - To squash `fixup!` commits, use the non-interactive `rebase_groom`
-  MCP tool.
+  MCP tool — only fixups the loop owns, or human-round fixups with
+  `squash_answer_status` verdict `squash`; git-groom Phase 0a decides,
+  and keeps the rest as `pick`.
 - To wait for CI, call `mcp__plugin_dev10x_cli__ci_check_status(
   wait=true)` — ONE call that polls server-side on a bounded budget.
   Never hand-roll `while … gh pr checks … sleep`, through Bash or

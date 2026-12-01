@@ -127,8 +127,14 @@ only job is squashing fixups skips to Phase 0a.
    assume the invocation is supervisor-driven and skip this
    precondition.
 
-2. If `invoker` matches `dev10x-coding:gh-pr-monitor` or another
-   background-agent skill, fetch the PR and count unresolved
+2. If the run's only job is squashing fixups — no rebase onto a new
+   base, no reorder, no reword, which is every run
+   `dev10x-coding:gh-pr-monitor` starts for a history-lint failure or
+   its Phase 2.6 — skip steps 3-4 and go straight to Phase 0a.
+   Phase 0a, not the thread count, decides what may be squashed.
+
+3. Otherwise, if `invoker` matches `dev10x-coding:gh-pr-monitor` or
+   another background-agent skill, fetch the PR and count unresolved
    threads via MCP tools:
 
    - `mcp__plugin_dev10x_cli__pr_detect()` → returns `pr_number`
@@ -139,7 +145,7 @@ only job is squashing fixups skips to Phase 0a.
      comments of every unresolved thread; the count is the
      length of the returned `comments` list
 
-3. If the count is greater than zero, refuse:
+4. If the count is greater than zero, refuse the rebase:
 
    ```
    BLOCKED: groom-refused-open-threads <count>
@@ -157,7 +163,7 @@ only job is squashing fixups skips to Phase 0a.
 
    Exit non-zero. Do NOT continue to Phase 1.
 
-4. If zero unresolved threads OR `invoker` indicates supervisor
+5. If zero unresolved threads OR `invoker` indicates supervisor
    session, proceed to Phase 0a normally.
 
 ### Phase 0a: Fixup Source Guard (GH-2008)
@@ -171,8 +177,14 @@ comment on a human thread holds a commit link to it, or (fail-safe) it
 touches a line an unresolved human thread is anchored on.
 
 1. **No human-round fixup** → continue; every fixup is squashable.
-2. **Human-round fixups, signed off** (that file § Sign-off check)
-   → continue; squash them all.
+2. **Human-round fixups, signed off** (that file § Sign-off check:
+   `squash_answer_status` returned `verdict: squash`, or, attended,
+   the supervisor is that round's reviewer and said yes in this
+   session; an `APPROVED` review alone is not a sign-off) → continue;
+   squash them all. On the tool path, push with
+   `push_safe(args=["--force-with-lease=<branch>:<head_sha>", "origin",
+   "<branch>"])` using the tool's reported `head_sha`, so a push that
+   landed after the read is never overwritten.
 3. **Human-round fixups, no sign-off** → squash only the agent-owned
    ones (that file § Squashing only agent-owned fixups) and keep the
    human-round ones as `pick`.
@@ -482,7 +494,7 @@ git autosquash-develop
 # 3. Run: ${CLAUDE_PLUGIN_ROOT}/skills/git/scripts/git-rebase-groom.sh <path> develop
 ```
 
-**Key insight:** For pure autosquash (squashing fixup commits into their targets), use `git autosquash-develop` — an alias that wraps `GIT_SEQUENCE_EDITOR=true git rebase -i --autosquash $(git merge-base develop HEAD)` internally, avoiding env-prefix and subshell permission friction. The rebase script (`git-rebase-groom.sh`) replaces the todo with your sequence file, so commits not listed in the file are dropped. Only use the script when you need custom sequence control.
+**Key insight:** For pure autosquash (squashing fixup commits into their targets) — and only when Phase 0a kept no human-round fixup — use `git autosquash-develop` — an alias that wraps `GIT_SEQUENCE_EDITOR=true git rebase -i --autosquash $(git merge-base develop HEAD)` internally, avoiding env-prefix and subshell permission friction. The rebase script (`git-rebase-groom.sh`) replaces the todo with your sequence file, so commits not listed in the file are dropped. Only use the script when you need custom sequence control.
 
 #### Strategy B: Full Restructure (for major reorganization)
 
@@ -883,7 +895,8 @@ vim file.py
 git add file.py
 git commit --fixup=$(git log --oneline | grep "original message" | cut -d' ' -f1)
 
-# Squash before pushing
+# Squash before pushing — ONLY when Phase 0a kept no human-round
+# fixup; otherwise use the rebase_groom sequence from Phase 0a
 git rebase -i --autosquash $(git merge-base develop HEAD)
 
 # Push
@@ -895,7 +908,8 @@ git push --force-with-lease
 Many repos have CI checks that block merging if fixup commits exist:
 
 ```bash
-# Squash all fixup commits
+# Squash all fixup commits — ONLY when Phase 0a kept no human-round
+# fixup; otherwise use the rebase_groom sequence from Phase 0a
 git rebase -i --autosquash $(git merge-base develop HEAD)
 
 # The editor opens with fixup commits already positioned - just save and exit
@@ -1071,8 +1085,8 @@ doesn't list ALL commits, the missing ones are dropped.
 **Symptom:** After running `git-rebase-groom.sh`, only a subset
 of commits remain in history.
 
-**Fix:** For simple autosquash (no custom reordering), skip the
-script entirely:
+**Fix:** For simple autosquash (no custom reordering), and only when
+Phase 0a kept no human-round fixup, skip the script entirely:
 
 ```bash
 git autosquash-develop
@@ -1156,6 +1170,8 @@ User: "Split 835fc34"
 
 1. Create fixup commits as you address review comments
 2. Reply to each comment with "Fixed in commit <sha>"
-3. Before final push, squash all fixups: `git rebase -i --autosquash`
+3. Before final push, squash the fixups Phase 0a allows:
+   `git rebase -i --autosquash` only when it kept no human-round
+   fixup, else its `rebase_groom` sequence
 4. Force push to trigger fresh CI run
 5. CI should now pass (no fixup commits blocking merge)

@@ -25,6 +25,8 @@ allowed-tools:
   # Phase 3 re-readies a PR its force-push drafted (GH-1731).
   - mcp__plugin_dev10x_cli__pr_get
   - mcp__plugin_dev10x_cli__squash_answer_status
+  # Standalone, Phase 0a posts the squash sign-off ask (fixup-source.md).
+  - mcp__plugin_dev10x_cli__pr_issue_comment
   - mcp__plugin_dev10x_cli__pr_ready
   # Phase 0 / Phase 4 PR detection and the Phase 3 push (GH-1703).
   - mcp__plugin_dev10x_cli__pr_detect

@@ -56,8 +56,11 @@ to the merge-base, interactively (`-i`), against the **local** `{base}` ref.
 It is not a rebase-onto-a-moved-base tool, and it is unusable unattended —
 no editor is attached, and a stale local ref lets it print "Successfully
 rebased" while HEAD never leaves stale ancestry (GH-964). Background agents
-groom with the non-interactive `rebase_groom` MCP tool (or
-`autosquash-{base}`, which resolves against `origin/{base}`), and catch up
+groom through `dev10x-coding:git-groom` — its Phase 0a squashes only
+fixups the loop owns, or human-round ones with `squash_answer_status`
+verdict `squash` — with the non-interactive `rebase_groom` MCP tool (or
+`autosquash-{base}`, which resolves against `origin/{base}`, only when
+`dev10x-coding:git-groom` Phase 0a kept no human-round fixup), and catch up
 with a moved base using `git fetch origin` then `git rebase origin/{base}`,
 asserting `git merge-base --is-ancestor origin/{base} HEAD` exits 0.
 

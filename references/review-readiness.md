@@ -101,8 +101,11 @@ the conditions are read: an unattended run reads all of them like an
 attended one.
 
 - **Unattended**: when the Fixups condition fails, groom instead of
-  refusing on it — `Skill(dev10x-coding:git-groom)` (an autosquash is
-  provably safe, so `history_rewrite` auto-advances), push with
+  refusing on it — `Skill(dev10x-coding:git-groom)` (a fixup-only
+  squash is provably safe, so `history_rewrite` auto-advances; it is a
+  plain autosquash only when no human-round fixup is kept, git-groom
+  `references/fixup-source.md` § Squashing only agent-owned fixups),
+  push with
   `--force-with-lease`, wait for CI once with
   `ci_check_status(wait=true)`, and run the check again.
   Then, for any condition still failing, **refuse**. Do not assign

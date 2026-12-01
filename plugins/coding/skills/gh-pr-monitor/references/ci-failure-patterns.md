@@ -150,10 +150,13 @@ ${CLAUDE_PLUGIN_ROOT}/skills/gh-pr-monitor/scripts/detect-fixup-commits.sh \
 3. Wait 60 seconds for GitHub to register new check suites
 4. Resume the Phase 1 CI monitoring loop
 
-**Note:** `dev10x-coding:git-groom` invokes the `git autosquash-{base}`
-alias under the hood — a non-interactive rebase with `--autosquash`
-that matches `fixup!` commit prefixes to their target commits and
-squashes them automatically. After the force-push, all previous CI
+**Note:** `dev10x-coding:git-groom` squashes only what its Phase 0a
+fixup-source guard allows. It uses the `git autosquash-{base}` alias —
+a non-interactive rebase with `--autosquash` that matches `fixup!`
+prefixes to their targets — only when Phase 0a kept no human-round
+fixup; otherwise it runs a `rebase_groom` sequence that keeps them
+(`dev10x-coding:git-groom` `references/fixup-source.md`). After the
+force-push, all previous CI
 results are invalidated — the agent must re-monitor from scratch.
 
 ## Coverage Failures

@@ -168,8 +168,10 @@ Delegate to `Skill(dev10x-coding:git-groom)` as the table says, with
 `invoker=dev10x-coding:gh-pr-monitor`: a squash-only run goes straight
 to Phase 0a, so open threads do not block it.
 The skill decides what may be squashed: agent-owned fixups go now;
-human-round fixups stay only while their reviewer has not signed off
-(`dev10x-coding:git-groom` `references/fixup-source.md`).
+human-round fixups stay unless `squash_answer_status` returns
+`verdict: squash` — an approval alone never squashes them
+(`dev10x-coding:git-groom` `references/fixup-source.md` § Sign-off
+check).
 Only when git-groom reports that it kept human-round fixups may the
 phase end with this check red, and the status line must then name the
 pending sign-off, not "expected".
