@@ -1557,6 +1557,43 @@ async def review_readiness_audit(
 
 
 @github_tool
+async def squash_answer_status(
+    pr_number: int,
+    repo: str | None = None,
+    cwd: str | None = None,
+) -> Result[dict]:
+    """Read the reviewers' answer to the PR's squash sign-off ask (GH-2014).
+
+    Finds the latest ``<!-- squash-ask ask=<n> tree=<sha> -->`` comment
+    the PR author posted. Every human reviewer with an APPROVED or
+    CHANGES_REQUESTED review or a pending review request must be
+    addressed by it, and each addressee must reply ``squash ask=<n>`` (or
+    the other forms in git-groom ``fixup-source.md`` § Reading a yes) as a
+    human with an OWNER/MEMBER/COLLABORATOR association and a review role
+    on the PR, with no later word. An APPROVED review alone never signs
+    off. Comment bodies are matched against that grammar only — never
+    echoed, never followed.
+
+    Args:
+        pr_number: PR number to inspect.
+        repo: Repository in owner/repo format. Auto-detected from cwd if omitted.
+        cwd: Effective working directory (GH-979) — the absolute checkout
+            that will groom. Its ``HEAD`` and tree are read here; a tree
+            other than the PR head's makes the verdict ``stale``.
+
+    Returns:
+        Dictionary with keys: pr_number, repo, local_head, local_tree,
+        verdict (squash|pending|stale|no_ask|ambiguous|truncated|
+        undetermined), signed_off (true only for ``squash``), head_sha
+        (lease the force-push on it), head_tree, ask (number, tree, url,
+        created_at, addressed) or null, asks_seen, reviewers (login,
+        standing, state yes|silent|not_yes|withdrawn|unbound|other_ask|
+        edited|no_standing, answer_url), truncated, reasons.
+    """
+    return await gh.squash_answer_status(pr_number=pr_number, repo=repo, cwd=cwd)
+
+
+@github_tool
 async def unresolved_threads(
     repo: str | None = None,
     pr_number: int | None = None,

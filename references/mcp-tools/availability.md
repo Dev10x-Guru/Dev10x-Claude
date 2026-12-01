@@ -105,6 +105,7 @@ supporting each tool:
 | `bot_review_status` | `cli` | GH-1832 | v0.114.0+ |
 | `review_readiness_audit` | `cli` | GH-1834 | v0.116.0+ |
 | `review_stamp_write` | `cli` | GH-1830 | v0.114.0+ |
+| `squash_answer_status` | `cli` | GH-2014 | v0.117.0+ |
 | `worktree_prune_candidates` | `cli` | GH-1930 | v0.116.0+ (`gh` for PR state; `herdr` optional, for open workspaces) |
 | `query` | `db` | PR #126 | v0.25.0+ |
 | `bq_query` | `db` | GH-1633 | v0.117.0+ (needs the `bq` CLI and `gcloud` auth) |

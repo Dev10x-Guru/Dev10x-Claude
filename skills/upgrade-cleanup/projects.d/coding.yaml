@@ -56,6 +56,8 @@ base_permissions:
   - "mcp__plugin_dev10x_cli__bot_review_status"
   # GH-1834: read-only readiness audit of review-requested PRs
   - "mcp__plugin_dev10x_cli__review_readiness_audit"
+  # GH-2014: read-only squash sign-off reader for gh-pr-monitor Phase 2.6
+  - "mcp__plugin_dev10x_cli__squash_answer_status"
   # pr_wait (GH-1833): read-only bounded PR wait; gh-pr-monitor waits
   # on `until="bot_at_head"` with it (GH-1832)
   - "mcp__plugin_dev10x_cli__pr_wait"

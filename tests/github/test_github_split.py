@@ -85,6 +85,7 @@ PRE_SPLIT_NAMES = (
     "ci_rerun",
     "bot_review_status",
     "review_readiness_audit",
+    "squash_answer_status",
     "pr_review_edit",
     "pr_issue_comment",
     "request_review",

@@ -16,6 +16,7 @@ allowed-tools:
   - mcp__plugin_dev10x_cli__pr_detect
   - mcp__plugin_dev10x_cli__pr_get
   - mcp__plugin_dev10x_cli__pr_issue_comment
+  - mcp__plugin_dev10x_cli__squash_answer_status
   - mcp__plugin_dev10x_cli__resolve_gate
   - mcp__plugin_dev10x_cli__unresolved_threads
   - mcp__plugin_dev10x_cli__check_top_level_comments
