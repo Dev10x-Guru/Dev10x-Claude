@@ -55,6 +55,7 @@ class TestBqShapedProgramNames:
             "$(echo -e 'b\\x71') rm ds.t",
             "`printf '\\x62\\x71'` rm ds.t",
             "$'\\x62q' rm ds.t",
+            "{bq,rm,ds.t}",
         ],
     )
     def test_blocks_bq_shaped_programs(self, command: str) -> None:
