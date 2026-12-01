@@ -28,10 +28,27 @@ class TestAnsiCQuoting:
             ("printf $'a\\tb\\n'", [["printf", "a\tb\n"]]),
             ("echo $'a;b|c'", [["echo", "a;b|c"]]),
             ("echo \"$'x'\"", [["echo", "$'x'"]]),
+            # GH-2019: hex and unicode escapes decode as bash decodes them.
+            ("$'\\x62q' rm", [["bq", "rm"]]),
+            ("$'\\x62\\x71'", [["bq"]]),
+            ("$'\\u0062q'", [["bq"]]),
+            ("$'\\U00000062q'", [["bq"]]),
+            ("$'\\x6'", [["\x06"]]),
+            ("$'\\xg'", [["\\xg"]]),
+            ("$'\\x'", [["\\x"]]),
+            ("$'\\UFFFFFFFF'", [["�"]]),
+            ("$'rm\\x00junk'", [["rm"]]),
         ],
     )
     def test_splits_as_bash_does(self, command: str, expected: list[list[str]]) -> None:
         assert _argvs(command) == expected
+
+    @pytest.mark.parametrize("command", ["echo $'\\ud800'", "echo $'\\U0000DFFF'"])
+    def test_lone_surrogate_is_untokenizable(self, command: str) -> None:
+        """GH-2019: no shell word holds a lone surrogate, and encoding one
+        downstream raises."""
+        with pytest.raises(UntokenizableCommandError):
+            command_segments(command=command)
 
     def test_unterminated_ansi_c_quote_is_untokenizable(self) -> None:
         with pytest.raises(UntokenizableCommandError):
