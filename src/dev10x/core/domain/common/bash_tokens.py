@@ -942,6 +942,21 @@ def command_segments(*, command: str) -> tuple[CommandSegment, ...]:
 
 
 @dataclass
+class _Held:
+    """A substitution holder's state, kept unfinalized while its body is read.
+
+    Finalizing the holder's argv on every opener made a command with
+    ``k`` substitutions cost ``O(k²)`` (GH-2017). ``argv`` keeps a
+    :data:`_SUBSTITUTION_MARK` where the substitution sits; ``glue`` is
+    what a glued token after it extends.
+    """
+
+    argv: list[str]
+    redirects: list[Redirect]
+    glue: _Glue
+
+
+@dataclass
 class _Segmenter:
     """The state machine behind :func:`command_segments`."""
 
@@ -961,9 +976,9 @@ class _Segmenter:
     # after it continue that command: `echo $(date) more > f` runs `echo`
     # with `more` and writes `f` through it.
     resumed: int | None = None
-    # Per open substitution's holder: its raw argv (with _SUBSTITUTION_MARK
-    # where the substitution sits) and what a glued token after it extends.
-    held: dict[int, tuple[list[str], _Glue]] = field(default_factory=dict)
+    # Per open substitution's holder, what it had when the substitution
+    # opened. Its segment is a placeholder until then (GH-2017).
+    held: dict[int, _Held] = field(default_factory=dict)
     # What a token glued to the previous one extends: `a$(b)c` is one argv
     # word, `>o$(b)` one redirect target.
     glue: _Glue = _Glue.NONE
@@ -984,6 +999,13 @@ class _Segmenter:
         if self.bare_operator is not None:
             self.redirects.append(Redirect(operator=self.bare_operator))
         self._flush(next_opener="")
+        for holder, held in self.held.items():
+            placeholder = self.segments[holder]
+            self.segments[holder] = CommandSegment(
+                argv=_finalized_argv(argv=held.argv),
+                opener=placeholder.opener,
+                redirects=(*held.redirects, *placeholder.redirects),
+            )
         return tuple(self.segments)
 
     def _current(self) -> CommandSegment:
@@ -1092,14 +1114,15 @@ class _Segmenter:
             self.argv.append(_SUBSTITUTION_MARK)
             after = _Glue.WORD
         self.closed_group = None
+        placeholder = CommandSegment(argv=(), opener=self.opener)
         if self.resumed is None:
             holder = len(self.segments)
-            self.segments.append(self._current())
+            self.segments.append(placeholder)
         else:
             holder = self.resumed
-            self.segments[holder] = self._current()
+            self.segments[holder] = placeholder
             self.resumed = None
-        self.held[holder] = (list(self.argv), after)
+        self.held[holder] = _Held(argv=self.argv, redirects=self.redirects, glue=after)
         self.open_groups.append(("`" if opener == "`" else "$(", holder))
         self.argv = []
         self.redirects = []
@@ -1111,10 +1134,11 @@ class _Segmenter:
             self.bare_operator = None
         self._flush(next_opener="")
         _, holder = self.open_groups.pop()
-        self.argv, self.glue = self.held.pop(holder)
-        held = self.segments[holder]
-        self.redirects = list(held.redirects)
-        self.opener = held.opener
+        held = self.held.pop(holder)
+        placeholder = self.segments[holder]
+        self.argv, self.glue = held.argv, held.glue
+        self.redirects = [*held.redirects, *placeholder.redirects]
+        self.opener = placeholder.opener
         self.resumed = holder
 
     def _extend_target(self, *, text: str) -> None:
