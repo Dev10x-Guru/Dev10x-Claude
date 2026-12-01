@@ -48,6 +48,7 @@ from dev10x.core.domain.claude_paths import ClaudeDir
 from dev10x.core.domain.common.bash_tokens import (
     MAX_NESTED_CHARS,
     MAX_NESTED_UNITS,
+    MAX_WRAPPER_STAGES,
     CommandTooComplexError,
     ProgramProbe,
     UntokenizableCommandError,
@@ -62,7 +63,8 @@ from dev10x.core.validators.base import ValidatorBase
 TOO_COMPLEX_MSG = (
     "BLOCKED: this command is too complex for DX003 to judge: it nests more "
     f"commands than the hook can expand in time (over {MAX_NESTED_UNITS} nested "
-    f"commands or {MAX_NESTED_CHARS} characters of them).\n"
+    f"commands, {MAX_NESTED_CHARS} characters of them, or {MAX_WRAPPER_STAGES} "
+    "stacked wrappers).\n"
     "Split it into simpler commands."
 )
 

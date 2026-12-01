@@ -467,6 +467,7 @@ class CommandTooComplexError(Exception):
 # itself. A hook killed at its timeout is not a block (GH-2017).
 MAX_NESTED_UNITS = 1024
 MAX_NESTED_CHARS = 1024 * 1024
+MAX_WRAPPER_STAGES = 64
 
 
 @dataclass
@@ -1899,10 +1900,22 @@ def _screen_commands(*, parts: list[str]) -> list[NestedCommand]:
     return [_typed(keys=keys) for keys in _screen_pieces(parts=parts)]
 
 
-def _keystroke_pieces(*, parts: list[str]) -> list[tuple[str, list[str]]]:
+def _runner_stages(*, parts: list[str]) -> list[list[str]]:
+    """Each wrapper's argv on the way to the program, then the program's.
+
+    Every stage is scanned to the end of ``parts``, so a chain of ``k``
+    wrappers costs ``O(k²)``; past :data:`MAX_WRAPPER_STAGES` the command
+    is refused instead (GH-2017).
+    """
     program, stages = _wrapper_walk(parts=parts)
+    if len(stages) > MAX_WRAPPER_STAGES:
+        raise CommandTooComplexError(f"over {MAX_WRAPPER_STAGES} stacked wrappers")
+    return [*stages, program]
+
+
+def _keystroke_pieces(*, parts: list[str]) -> list[tuple[str, list[str]]]:
     pieces: list[tuple[str, list[str]]] = []
-    for stage in (*stages, program):
+    for stage in _runner_stages(parts=parts):
         name = stage[0].rsplit("/", 1)[-1] if stage else ""
         if name == "screen":
             session = _option_values(parts=stage, options=_SCREEN_TARGET_OPTIONS)
@@ -2081,8 +2094,9 @@ def runner_commands(*, parts: list[str]) -> list[NestedCommand]:
     (``screen -X stuff 'psql\\n'``), so each wrapper stripped on the way
     to the program is asked for its nested commands too (GH-2001).
     """
-    program, stages = _wrapper_walk(parts=parts)
-    return [nested for stage in (*stages, program) for nested in nested_commands(parts=stage)]
+    return [
+        nested for stage in _runner_stages(parts=parts) for nested in nested_commands(parts=stage)
+    ]
 
 
 def _runner_bodies(*, unit: str) -> list[NestedCommand]:

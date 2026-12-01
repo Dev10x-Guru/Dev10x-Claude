@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import time
 
 import pytest
@@ -10,6 +11,7 @@ from dev10x.core.domain.common.bash_tokens import (
     GIT_C_DIR_RE,
     GIT_C_PREFIX_RE,
     MAX_NESTED_UNITS,
+    MAX_WRAPPER_STAGES,
     CommandTooComplexError,
     NestedCommand,
     ProgramProbe,
@@ -1129,6 +1131,52 @@ class TestExpansionBudget:
         command_segments(command=command)
 
         assert time.perf_counter() - start < 1.0
+
+    @pytest.mark.parametrize(
+        "piece",
+        [
+            "sudo ",
+            "screen ",
+            "nice ",
+            "env ",
+            "timeout 1 ",
+            "eval ",
+            "ssh h ",
+            "su -c ",
+            "watch ",
+            "flock f ",
+            "docker exec c ",
+            "find . -exec ",
+            "parallel ",
+            "tmux send-keys ",
+            "xargs ",
+            "git -c x=y ",
+            "op run -- ",
+        ],
+    )
+    def test_runner_chains_expand_or_refuse_quickly(self, piece: str) -> None:
+        command = piece * (64 * 1024 // len(piece)) + "psql"
+        start = time.perf_counter()
+
+        with contextlib.suppress(CommandTooComplexError):
+            tagged_command_units(command=command)
+
+        assert time.perf_counter() - start < 1.0
+
+    @pytest.mark.parametrize("piece", ["screen ", "sudo screen "])
+    def test_wrapper_stages_past_the_cap_raise(self, piece: str) -> None:
+        stages = MAX_WRAPPER_STAGES + 1
+        command = piece * (stages // piece.count(" ") + 1) + "-X stuff psql"
+
+        with pytest.raises(CommandTooComplexError):
+            runner_commands(parts=command.split())
+        with pytest.raises(CommandTooComplexError):
+            typed_stream(segments=[command.split()])
+
+    def test_wrapper_stages_at_the_cap_are_judged(self) -> None:
+        parts = ["screen"] * MAX_WRAPPER_STAGES + ["-X", "stuff", "psql"]
+
+        assert NestedCommand(command="psql") in runner_commands(parts=parts)
 
     def test_is_not_a_value_error(self) -> None:
         """Callers skip a ValueError (untokenizable), which would fail open."""
