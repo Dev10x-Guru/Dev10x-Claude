@@ -486,7 +486,14 @@ MAX_GROUP_REDIRECT_SLOTS = 1024 * 1024
 
 
 @dataclass
-class _ExpansionBudget:
+class ExpansionBudget:
+    """Units and characters one walk may expand; past either it raises.
+
+    A caller walking one command shares a single :func:`screen_budget`
+    across every unit and wrapper stage it reads screen keys from: each
+    stacked ``screen`` re-reads the same payload (GH-2017).
+    """
+
     max_units: int = MAX_NESTED_UNITS
     max_chars: int = MAX_NESTED_CHARS
     units: int = 0
@@ -499,6 +506,15 @@ class _ExpansionBudget:
             raise CommandTooComplexError(
                 f"over {self.max_units} nested commands or {self.max_chars} characters"
             )
+
+
+def screen_budget() -> ExpansionBudget:
+    """A fresh budget for the screen keys one command may type."""
+    return ExpansionBudget(max_chars=MAX_SCREEN_CHARS)
+
+
+def _budget_or_new(*, budget: ExpansionBudget | None) -> ExpansionBudget:
+    return screen_budget() if budget is None else budget
 
 
 @lru_cache(maxsize=_LEX_CACHE_SIZE)
@@ -516,7 +532,8 @@ def tagged_command_units(*, command: str) -> tuple[NestedCommand, ...]:
     Raises :class:`CommandTooComplexError` past either cap; the caller
     must block the command.
     """
-    budget = _ExpansionBudget()
+    budget = ExpansionBudget()
+    screen = screen_budget()
     remote_by_unit = {command: False}
     pending = [command]
     while pending:
@@ -529,7 +546,7 @@ def tagged_command_units(*, command: str) -> tuple[NestedCommand, ...]:
             ),
             *(
                 NestedCommand(command=nested.command, remote=parent_remote or nested.remote)
-                for nested in _runner_bodies(unit=unit)
+                for nested in _runner_bodies(unit=unit, screen_budget=screen)
             ),
         ]
         for body in bodies:
@@ -1007,8 +1024,8 @@ class _Segmenter:
     # pattern: `a|if)`.
     pattern_list: bool = False
     last_operator: str = ""
-    group_redirect_budget: _ExpansionBudget = field(
-        default_factory=lambda: _ExpansionBudget(
+    group_redirect_budget: ExpansionBudget = field(
+        default_factory=lambda: ExpansionBudget(
             max_units=MAX_GROUP_REDIRECT_SLOTS, max_chars=MAX_GROUP_REDIRECT_SLOTS
         )
     )
@@ -1278,7 +1295,7 @@ def _attribute_group_redirects(
     segments: list[CommandSegment],
     group: tuple[int, int],
     redirects: list[Redirect],
-    budget: _ExpansionBudget,
+    budget: ExpansionBudget,
 ) -> None:
     """Add a group's redirects to every segment the group encloses.
 
@@ -1912,20 +1929,15 @@ def _screen_keys(*, payload: str) -> list[str]:
     return keys
 
 
-def _screen_pieces(*, parts: list[str]) -> list[list[str]]:
+def _screen_pieces(*, parts: list[str], budget: ExpansionBudget) -> list[list[str]]:
     """Keys ``screen -X stuff`` types, or ``register`` stores for ``paste``.
 
     Also read inside ``-X eval '…'``.
 
     Every payload is joined from the rest of ``parts``, and every ``eval``
     re-reads the rest, so repeating either costs ``O(k²)``. Each is charged
-    before it is built, against :data:`MAX_SCREEN_CHARS` (GH-2017).
+    to ``budget`` before it is built (GH-2017).
     """
-    budget = _ExpansionBudget(max_chars=MAX_SCREEN_CHARS)
-    return _budgeted_screen_pieces(parts=parts, budget=budget)
-
-
-def _budgeted_screen_pieces(*, parts: list[str], budget: _ExpansionBudget) -> list[list[str]]:
     tails = _tail_chars(words=parts)
     pieces: list[list[str]] = []
     for idx, token in enumerate(parts[1:], start=1):
@@ -1942,15 +1954,15 @@ def _budgeted_screen_pieces(*, parts: list[str], budget: _ExpansionBudget) -> li
             for screen_command in parts[idx + 1 :]:
                 budget.charge(size=len(screen_command))
                 pieces.extend(
-                    _budgeted_screen_pieces(
+                    _screen_pieces(
                         parts=["screen", *split_tokens(command=screen_command)], budget=budget
                     )
                 )
     return pieces
 
 
-def _screen_commands(*, parts: list[str]) -> list[NestedCommand]:
-    return [_typed(keys=keys) for keys in _screen_pieces(parts=parts)]
+def _screen_commands(*, parts: list[str], budget: ExpansionBudget) -> list[NestedCommand]:
+    return [_typed(keys=keys) for keys in _screen_pieces(parts=parts, budget=budget)]
 
 
 def _runner_stages(*, parts: list[str]) -> list[list[str]]:
@@ -1959,13 +1971,15 @@ def _runner_stages(*, parts: list[str]) -> list[list[str]]:
     return [*stages, program]
 
 
-def _keystroke_pieces(*, parts: list[str]) -> list[tuple[str, list[str]]]:
+def _keystroke_pieces(*, parts: list[str], budget: ExpansionBudget) -> list[tuple[str, list[str]]]:
     pieces: list[tuple[str, list[str]]] = []
     for stage in _runner_stages(parts=parts):
         name = stage[0].rsplit("/", 1)[-1] if stage else ""
         if name == "screen":
             session = _option_values(parts=stage, options=_SCREEN_TARGET_OPTIONS)
-            pieces.extend((f"screen:{session}", keys) for keys in _screen_pieces(parts=stage))
+            pieces.extend(
+                (f"screen:{session}", keys) for keys in _screen_pieces(parts=stage, budget=budget)
+            )
         elif name == "tmux":
             pieces.extend(_tmux_pieces(parts=stage))
     return pieces
@@ -1986,7 +2000,11 @@ def _is_literal_key(*, key: str) -> bool:
     )
 
 
-def typed_streams(*, units: Sequence[Sequence[Sequence[str]]]) -> list[NestedCommand]:
+def typed_streams(
+    *,
+    units: Sequence[Sequence[Sequence[str]]],
+    screen_budget: ExpansionBudget | None = None,
+) -> list[NestedCommand]:
     """The text typed across several keystroke calls, as one line (GH-2001).
 
     ``units`` holds each unit's segment argvs. ``tmux send-keys ps; tmux
@@ -1997,9 +2015,17 @@ def typed_streams(*, units: Sequence[Sequence[Sequence[str]]]) -> list[NestedCom
     typed letters, erasures ignored, are added as an opaque line, which
     DX004 judges as a multiset. Empty when fewer than two pieces are typed:
     one piece is already judged on its own by :func:`nested_commands`.
+
+    Every key read is charged to ``screen_budget``; pass the one budget
+    a whole command's walk shares, or a fresh one is used (GH-2017).
     """
+    budget = _budget_or_new(budget=screen_budget)
     grouped = [
-        [piece for argv in segments for piece in _keystroke_pieces(parts=list(argv))]
+        [
+            piece
+            for argv in segments
+            for piece in _keystroke_pieces(parts=list(argv), budget=budget)
+        ]
         for segments in units
     ]
     pieces = [piece for group in grouped for piece in group]
@@ -2022,9 +2048,13 @@ def typed_streams(*, units: Sequence[Sequence[Sequence[str]]]) -> list[NestedCom
     return streams
 
 
-def typed_stream(*, segments: Sequence[Sequence[str]]) -> list[NestedCommand]:
+def typed_stream(
+    *,
+    segments: Sequence[Sequence[str]],
+    screen_budget: ExpansionBudget | None = None,
+) -> list[NestedCommand]:
     """:func:`typed_streams` for one unit's segments."""
-    return typed_streams(units=[segments])
+    return typed_streams(units=[segments], screen_budget=screen_budget)
 
 
 # git runs a configured value as a program: `core.pager`, `core.editor`,
@@ -2074,13 +2104,16 @@ def _find_exec_commands(*, parts: list[str]) -> list[str]:
     return commands
 
 
-def nested_commands(*, parts: list[str]) -> list[NestedCommand]:
+def nested_commands(
+    *, parts: list[str], screen_budget: ExpansionBudget | None = None
+) -> list[NestedCommand]:
     """Commands a runner in ``parts`` executes on the caller's behalf (GH-1774).
 
     ``parts`` is one segment's argv after :func:`strip_command_wrappers`.
     ``ssh host 'dropdb x'`` yields ``dropdb x`` (remote); ``su app -c
     'python -c x'`` yields ``python -c x``. A container CLI yields every
     candidate suffix. Empty for anything that runs no nested command.
+    Screen keys are charged to ``screen_budget``, or to a fresh one.
     """
     if not parts:
         return []
@@ -2104,7 +2137,8 @@ def nested_commands(*, parts: list[str]) -> list[NestedCommand]:
     elif name == "tmux":
         return _distinct(commands=_tmux_commands(parts=parts))
     elif name == "screen":
-        return _distinct(commands=_screen_commands(parts=parts))
+        budget = _budget_or_new(budget=screen_budget)
+        return _distinct(commands=_screen_commands(parts=parts, budget=budget))
     elif name == "git":
         commands = _git_commands(parts=parts)
     elif name == "parallel":
@@ -2133,19 +2167,26 @@ def _distinct(*, commands: list[NestedCommand]) -> list[NestedCommand]:
     return list(merged.values())
 
 
-def runner_commands(*, parts: list[str]) -> list[NestedCommand]:
+def runner_commands(
+    *, parts: list[str], screen_budget: ExpansionBudget | None = None
+) -> list[NestedCommand]:
     """:func:`nested_commands` for one segment's raw argv, wrappers included.
 
     ``screen`` is both a wrapper (``screen psql``) and a keystroke runner
     (``screen -X stuff 'psql\\n'``), so each wrapper stripped on the way
-    to the program is asked for its nested commands too (GH-2001).
+    to the program is asked for its nested commands too (GH-2001). Every
+    stage re-reads the same screen payload, so all of them share one
+    ``screen_budget`` (GH-2017).
     """
+    budget = _budget_or_new(budget=screen_budget)
     return [
-        nested for stage in _runner_stages(parts=parts) for nested in nested_commands(parts=stage)
+        nested
+        for stage in _runner_stages(parts=parts)
+        for nested in nested_commands(parts=stage, screen_budget=budget)
     ]
 
 
-def _runner_bodies(*, unit: str) -> list[NestedCommand]:
+def _runner_bodies(*, unit: str, screen_budget: ExpansionBudget) -> list[NestedCommand]:
     # Cheap word probe first: the hook runs on every Bash call under a CI
     # latency benchmark, and most commands name no runner at all.
     if not _RUNNER_PROBE.found_in(command=unit):
@@ -2155,9 +2196,14 @@ def _runner_bodies(*, unit: str) -> list[NestedCommand]:
     except UntokenizableCommandError:
         return []
     nested = [
-        nested for segment in segments for nested in runner_commands(parts=list(segment.argv))
+        nested
+        for segment in segments
+        for nested in runner_commands(parts=list(segment.argv), screen_budget=screen_budget)
     ]
-    return [*nested, *typed_stream(segments=[segment.argv for segment in segments])]
+    streams = typed_stream(
+        segments=[segment.argv for segment in segments], screen_budget=screen_budget
+    )
+    return [*nested, *streams]
 
 
 # Shells that run a script given as a `-c` string, a heredoc or a
