@@ -30,6 +30,7 @@ from dev10x.core.domain.common.bash_tokens import (
     ANY_CASE_ENV_VAR_RE,
     SUBSTITUTION_WORD,
     CommandSegment,
+    CommandTooComplexError,
     ProgramProbe,
     UntokenizableCommandError,
     command_position_re,
@@ -507,8 +508,9 @@ TOO_COMPLEX_MSG = (
 )
 
 
-class _TooComplexError(Exception):
-    """A command exceeded a DX004 expansion cap; the caller blocks it."""
+# One error for DX004's caps and the shared walk's (GH-2017), so every
+# `except _TooComplexError` below blocks either.
+_TooComplexError = CommandTooComplexError
 
 
 def _cap_fallback(*, text: str) -> None:
@@ -1318,8 +1320,12 @@ class SqlSafetyValidator(ValidatorBase):
         )
 
     def validate(self, inp: HookInput) -> HookResult | None:
-        command = inp.command
+        try:
+            return self._validate(command=inp.command)
+        except _TooComplexError:
+            return HookResult(message=TOO_COMPLEX_MSG)
 
+    def _validate(self, *, command: str) -> HookResult | None:
         result = self._check_direct_connection(command=command)
         if result:
             return result

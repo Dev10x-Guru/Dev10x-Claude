@@ -1637,6 +1637,23 @@ class TestExpansionCaps:
         assert result is not None
         assert _TOO_COMPLEX in result.message
 
+    @pytest.mark.parametrize("size", [100, 1000, 5000])
+    def test_nested_container_clis_are_blocked_quickly(self, size: int) -> None:
+        """GH-2017: each suffix opening another container CLI expands again."""
+        result, elapsed = _timed_validate(command="docker run" + " docker" * size + " dropdb x")
+
+        assert result is not None
+        assert elapsed < _FAST_ENOUGH_SECONDS
+
+    def test_walk_cap_blocks_the_runner_walk_too(self) -> None:
+        """DX004's own walk reaches the shared container expander too."""
+        result, _ = _timed_validate(
+            command="kubectl exec " + " ".join(["x" * 4096] * 64) + " psql"
+        )
+
+        assert result is not None
+        assert _TOO_COMPLEX in result.message
+
     def test_unknown_program_under_the_operand_cap_is_judged(self) -> None:
         result, _ = _timed_validate(command="./x " + "a " * 63 + "psql")
 

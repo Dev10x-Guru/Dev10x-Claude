@@ -455,6 +455,34 @@ def command_units(*, command: str, include_remote: bool = True) -> tuple[str, ..
     )
 
 
+class CommandTooComplexError(Exception):
+    """``command`` nests more than one hook call can expand in time (GH-2017).
+
+    Not a :class:`ValueError`: callers skip an untokenizable command, and
+    a command too complex to expand must be blocked, never skipped.
+    """
+
+
+# What one tagged_command_units call may expand beyond the command
+# itself. A hook killed at its timeout is not a block (GH-2017).
+MAX_NESTED_UNITS = 1024
+MAX_NESTED_CHARS = 1024 * 1024
+
+
+@dataclass
+class _ExpansionBudget:
+    units: int = 0
+    chars: int = 0
+
+    def charge(self, *, text: str) -> None:
+        self.units += 1
+        self.chars += len(text)
+        if self.units > MAX_NESTED_UNITS or self.chars > MAX_NESTED_CHARS:
+            raise CommandTooComplexError(
+                f"over {MAX_NESTED_UNITS} nested commands or {MAX_NESTED_CHARS} characters"
+            )
+
+
 @lru_cache(maxsize=_LEX_CACHE_SIZE)
 def tagged_command_units(*, command: str) -> tuple[NestedCommand, ...]:
     """:func:`command_units`, each tagged with whether it runs remotely.
@@ -463,7 +491,14 @@ def tagged_command_units(*, command: str) -> tuple[NestedCommand, ...]:
     flag used to flatten twice. A unit is remote when every path to it
     goes through ``ssh`` or a container; one local path makes it local,
     which is what flattening without the remote bodies used to decide.
+
+    Every nested command found is charged, repeats included, so the walk
+    is bounded by :data:`MAX_NESTED_UNITS` and :data:`MAX_NESTED_CHARS`.
+
+    Raises :class:`CommandTooComplexError` past either cap; the caller
+    must block the command.
     """
+    budget = _ExpansionBudget()
     remote_by_unit = {command: False}
     pending = [command]
     while pending:
@@ -482,6 +517,7 @@ def tagged_command_units(*, command: str) -> tuple[NestedCommand, ...]:
         for body in bodies:
             if not body.command.strip():
                 continue
+            budget.charge(text=body.command)
             known = remote_by_unit.get(body.command)
             if known is None or (known and not body.remote):
                 remote_by_unit[body.command] = body.remote
@@ -1517,11 +1553,24 @@ def _container_commands(*, parts: list[str]) -> list[str]:
         tail = parts[parts.index("--") + 1 :]
         return [shlex.join(tail)] if tail else []
     words = parts[1:]
-    return [
-        shlex.join(words[start:])
-        for start, word in enumerate(words)
-        if not word.startswith("-") and "=" not in word
+    starts = [
+        start for start, word in enumerate(words) if not word.startswith("-") and "=" not in word
     ]
+    _check_suffix_chars(words=words, starts=starts)
+    return [shlex.join(words[start:]) for start in starts]
+
+
+def _check_suffix_chars(*, words: list[str], starts: list[int]) -> None:
+    """Refuse suffixes too long to build, before building them (GH-2017).
+
+    Each suffix copies the words after it, so ``k`` starts cost ``O(k²)``
+    characters; summing the lengths first keeps the refusal linear.
+    """
+    tail_chars = [0] * (len(words) + 1)
+    for index in range(len(words) - 1, -1, -1):
+        tail_chars[index] = tail_chars[index + 1] + len(words[index]) + 1
+    if sum(tail_chars[start] for start in starts) > MAX_NESTED_CHARS:
+        raise CommandTooComplexError(f"container command suffixes over {MAX_NESTED_CHARS} chars")
 
 
 def _su_command(*, parts: list[str]) -> str:

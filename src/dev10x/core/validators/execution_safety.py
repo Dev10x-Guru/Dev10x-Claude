@@ -46,6 +46,9 @@ from typing import ClassVar
 from dev10x.core.domain import HookInput, HookResult
 from dev10x.core.domain.claude_paths import ClaudeDir
 from dev10x.core.domain.common.bash_tokens import (
+    MAX_NESTED_CHARS,
+    MAX_NESTED_UNITS,
+    CommandTooComplexError,
     ProgramProbe,
     UntokenizableCommandError,
     command_position_re,
@@ -55,6 +58,13 @@ from dev10x.core.domain.common.bash_tokens import (
 )
 from dev10x.core.domain.profile_tier import ProfileTier
 from dev10x.core.validators.base import ValidatorBase
+
+TOO_COMPLEX_MSG = (
+    "BLOCKED: this command is too complex for DX003 to judge: it nests more "
+    f"commands than the hook can expand in time (over {MAX_NESTED_UNITS} nested "
+    f"commands or {MAX_NESTED_CHARS} characters of them).\n"
+    "Split it into simpler commands."
+)
 
 # Verbs that write a file when paired with a redirect. Judged in
 # COMMAND position only (GH-1087) — see `_check_shell_writes`.
@@ -448,6 +458,12 @@ class ExecutionSafetyValidator(ValidatorBase):
         return True
 
     def validate(self, inp: HookInput) -> HookResult | None:
+        try:
+            return self._validate(inp=inp)
+        except CommandTooComplexError:
+            return HookResult(message=TOO_COMPLEX_MSG)
+
+    def _validate(self, *, inp: HookInput) -> HookResult | None:
         # Check shell writes first; if flagged, report immediately.
         result = self._check_shell_writes(command=inp.command)
         if result:
