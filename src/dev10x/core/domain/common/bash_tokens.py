@@ -588,9 +588,15 @@ _BLANKS = " \t"
 _ANSI_C_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "a": "\a", "e": "\x1b"}
 _OCTAL_DIGITS = frozenset("01234567")
 _OCTAL_ESCAPE_MAX_DIGITS = 3
-# `$'\160ython3'` runs python3, and only the scanner decodes it, so a
-# probe that misses the raw text looks again at the decoded words.
-_OCTAL_ESCAPE = re.compile(r"\\[0-7]")
+# `$'\160ython3'` and `$'\x70ython3'` run python3, and only the scanner
+# decodes them, so a probe that misses the raw text looks again at the
+# decoded words.
+_OCTAL_ESCAPE = re.compile(r"\\(?:[0-7]|[xuU][0-9A-Fa-f])")
+_HEX_ESCAPE_WIDTHS = {"x": 2, "u": 4, "U": 8}
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+_MAX_CODE_POINT = 0x10FFFF
+_SURROGATE_FIRST = 0xD800
+_SURROGATE_LAST = 0xDFFF
 _DOUBLE_QUOTE_ESCAPES = '$`"\\\n'
 
 # Reserved words that may open a segment without being the program it
@@ -887,6 +893,8 @@ class _Scanner:
 
     def _ansi_c_escape(self) -> str:
         escaped = self.source[self.index + 1]
+        if escaped in _HEX_ESCAPE_WIDTHS:
+            return self._ansi_c_hex_escape(width=_HEX_ESCAPE_WIDTHS[escaped])
         if escaped not in _OCTAL_DIGITS:
             self.index += 2
             return _ANSI_C_ESCAPES.get(escaped, escaped)
@@ -897,6 +905,22 @@ class _Scanner:
         digits = self.source[self.index + 1 : end]
         self.index = end
         return chr(int(digits, 8) & 0xFF)
+
+    def _ansi_c_hex_escape(self, *, width: int) -> str:
+        """``\\xHH``, ``\\uHHHH`` or ``\\UHHHHHHHH``: ``$'\\x62q'`` is ``bq``
+        (GH-2019). With no hex digit, bash keeps the escape as written."""
+        start = self.index + 2
+        end = start
+        limit = min(start + width, len(self.source))
+        while end < limit and self.source[end] in _HEX_DIGITS:
+            end += 1
+        self.index = end
+        if end == start:
+            return self.source[start - 2 : start]
+        code = int(self.source[start:end], 16)
+        if _SURROGATE_FIRST <= code <= _SURROGATE_LAST:
+            raise UntokenizableCommandError("lone surrogate in an ANSI-C quote")
+        return chr(code) if code <= _MAX_CODE_POINT else "�"
 
     def _double_quoted(self) -> str:
         chars: list[str] = []
@@ -1380,10 +1404,12 @@ _WRAPPER_PREFIX = (
 )
 
 
-def command_position_re(*, program: str) -> re.Pattern[str]:
+def command_position_re(*, program: str, word_end: bool = True) -> re.Pattern[str]:
     """Match ``program`` in command position, not as an argument (GH-971).
 
-    ``program`` is a regex fragment. The match must follow a command
+    ``program`` is a regex fragment, followed by a word boundary unless
+    ``word_end`` is false: ``[$`]`` starts a computed name, and no word
+    boundary follows a ``$``. The match must follow a command
     boundary, optionally behind env assignments, wrappers, runners and
     their option values (``sudo -u app``, ``timeout 30``, ``ssh host``)
     and a directory prefix (``/bin/sh``). A bare word search would also
@@ -1402,7 +1428,7 @@ def command_position_re(*, program: str) -> re.Pattern[str]:
         + _DIRECTORY
         + r"(?:"
         + program
-        + r")\b"
+        + (r")\b" if word_end else ")")
     )
 
 
