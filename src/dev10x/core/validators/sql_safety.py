@@ -339,7 +339,7 @@ _SUBSTITUTION_RE = re.compile(rf"\$\(|`|{re.escape(SUBSTITUTION_WORD)}")
 # the raw text, so the walk runs (GH-2005).
 _SCRIPT_RUNNER_RE = re.compile(
     r"\b(?:eval|source|bash|sh|zsh|dash|ksh|csh|tcsh|fish|ash|rbash|mksh)\s"
-    r"|(?:^|[;&|(\n])\s*\.\s"
+    r"|(?:^|[;&|(\n])[^\S\n]*\.\s"
 )
 _ANY_SUBSTITUTION_RE = re.compile(r"\$\(|`|[<>]\(")
 
