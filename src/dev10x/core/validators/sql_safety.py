@@ -20,7 +20,7 @@ import os
 import re
 import shlex
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import ClassVar, Protocol
 
@@ -48,6 +48,7 @@ from dev10x.core.domain.common.bash_tokens import (
     split_tokens,
     strip_command_wrappers,
     substitution_bodies,
+    substitution_spans,
     tmux_command_name,
     typed_stream,
     typed_streams,
@@ -62,14 +63,16 @@ from dev10x.core.domain.rules.read_only_sql import (
 from dev10x.core.domain.rules.read_only_sql import (
     validate_read_only_sql as _validate_sql,
 )
-from dev10x.core.validators._bq_names import (
+from dev10x.core.validators._program_names import (
     NameExpansionBudget,
     Values,
     assigned_values,
-    bq_shaped_word_in,
     bq_starts_a_word,
     decoded_escapes,
-    program_may_be_bq,
+    has_brace_list,
+    names_spelled_by,
+    program_may_be,
+    shaped_word_in,
 )
 from dev10x.core.validators.base import ValidatorBase
 
@@ -260,6 +263,7 @@ _EXPORTING_BUILTINS = frozenset({"export", "declare", "typeset", "readonly", "lo
 _COMPUTED_WORD_RE = re.compile(r"[$`]")
 _SIMPLE_COMMAND_END_RE = re.compile(r"[;&|\n]")
 
+_BQ_NAMES = frozenset({"bq"})
 _BQ_WORD_RE = re.compile(r"(?<![\w.-])bq(?![\w.-])")
 _BQ_LETTERS_WINDOW = 1024
 _BQ_LETTERS_MAX_CALLS = 64
@@ -413,8 +417,89 @@ def _psql_word_anywhere(*, command: str) -> bool:
 
 
 def _runs_psql(parts: list[str]) -> bool:
+    return any(words and _is_psql_binary(words[0]) for words in _program_readings(parts=parts))
+
+
+def _shared_reading_runs_psql(*, parts: list[str]) -> bool:
+    """:func:`_runs_psql` on the shared reading alone, for an exemption."""
     words = strip_command_wrappers(parts=parts)
     return bool(words) and _is_psql_binary(words[0])
+
+
+# An assignment ANY_CASE_ENV_VAR_RE does not skip: a quoted value with a
+# blank (`FOO='a b' dropdb x`) or an append (`FOO+=x`). Bash still reads
+# it as an assignment, so the program behind it runs (GH-2010).
+_UNSKIPPED_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\+?=")
+# Where such a token can come from in raw text: an append, a value whose
+# blank is quoted or escaped, or a value computed by `$(…)`, `` `…` ``,
+# `${…}` or `$'…'`, which may hold a blank too. A value word stops at the
+# next `=`, so a run like `A=b=b=…` is scanned once.
+_UNSKIPPED_ASSIGNMENT_HINT_RE = re.compile(r"\w\+=|=[^\s;&|()<>=]*(?:['\"\\`]|\$[({'])")
+
+
+# A token that may be an assignment the shared reading keeps: an append,
+# or a value holding a blank or an open brace. Tokens are joined on NUL,
+# and a match starts only at a token start; argv holding a NUL of its
+# own takes the loop instead.
+_TOKEN_JOIN = "\0"
+_UNSKIPPED_TOKEN_RE = re.compile(r"(?:^|\0)[A-Za-z_][A-Za-z0-9_]*(?:\+=|=[^\0]*?[\s{])")
+
+
+def _is_unskipped_assignment(*, token: str) -> bool:
+    return bool(_UNSKIPPED_ASSIGNMENT_RE.match(token)) and not ANY_CASE_ENV_VAR_RE.match(token)
+
+
+def _without_unskipped_assignments(*, parts: list[str]) -> list[str]:
+    """``parts`` without the assignments the shared reading keeps.
+
+    The lexer splits ``FOO=${x:-a b}`` at its blank, so an assignment
+    whose ``{`` is still open takes the tokens up to its ``}`` with it.
+    One regex over the joined tokens rules most argv out first, so a
+    long run of flags costs no Python loop.
+    """
+    joined = _TOKEN_JOIN.join(parts)
+    separators_only = joined.count(_TOKEN_JOIN) == max(len(parts) - 1, 0)
+    if separators_only and not _UNSKIPPED_TOKEN_RE.search(joined):
+        return parts
+    kept: list[str] = []
+    open_braces = 0
+    for token in parts:
+        if open_braces:
+            open_braces = max(0, open_braces + token.count("{") - token.count("}"))
+            continue
+        if _is_unskipped_assignment(token=token):
+            continue
+        if _UNSKIPPED_ASSIGNMENT_RE.match(token):
+            open_braces = max(0, token.count("{") - token.count("}"))
+            if open_braces:
+                continue
+        kept.append(token)
+    return kept
+
+
+def _program_readings(*, parts: list[str]) -> list[list[str]]:
+    """The argv ``parts`` may run: the shared reading, and the one past an
+    assignment it does not skip (GH-2010).
+
+    Only a refusal reads the second; an exemption keeps the shared reading
+    alone, so ``FOO='a b' echo psql`` is not newly exempt as an ``echo``.
+    """
+    readings = [strip_command_wrappers(parts=parts)]
+    kept = _without_unskipped_assignments(parts=parts)
+    if len(kept) != len(parts):
+        readings.append(strip_command_wrappers(parts=kept))
+    return readings
+
+
+def _assignment_variants(*, segments: Iterable[CommandSegment]) -> list[CommandSegment]:
+    """Each segment again without the assignments the shared walk does not
+    skip, so its runners and scripts are read too (GH-2010)."""
+    variants: list[CommandSegment] = []
+    for segment in segments:
+        kept = _without_unskipped_assignments(parts=list(segment.argv))
+        if len(kept) != len(segment.argv):
+            variants.append(replace(segment, argv=tuple(kept)))
+    return variants
 
 
 @dataclass(frozen=True)
@@ -601,7 +686,7 @@ def _host_wrapped_commands(*, parts: list[str]) -> list[str]:
     return [
         nested.command
         for nested in nested_commands(parts=parts)
-        if not _runs_psql(split_tokens(command=nested.command))
+        if not _shared_reading_runs_psql(parts=split_tokens(command=nested.command))
     ]
 
 
@@ -655,7 +740,7 @@ def _psql_units(*, command: str, budget: _WalkBudget) -> Iterator[_PsqlUnit]:
         runs_output = False
         computes_value = False
         substituted_value = bool(_SUBSTITUTED_VALUE_RE.search(unit))
-        for segment in segments:
+        for segment in (*segments, *_assignment_variants(segments=segments)):
             parts = list(segment.argv)
             if _is_exempt_psql_wrapper(parts):
                 pending.extend(
@@ -1025,14 +1110,24 @@ class _BqNames:
             return True
         if self.names_bq and _COMPUTED_WORD_RE.search(word):
             return True
-        return program_may_be_bq(word=word, values=self.values, budget=self.budget)
+        return program_may_be(word=word, values=self.values, budget=self.budget, names=_BQ_NAMES)
 
 
 def _check_bq_segment(*, parts: list[str], names: _BqNames) -> HookResult | None:
     """Judge one segment whose program may be bq."""
-    words = strip_command_wrappers(parts=parts)
+    for words in _program_readings(parts=parts):
+        result = _check_bq_words(words=words, names=names)
+        if result:
+            return result
+    return None
+
+
+def _check_bq_words(*, words: list[str], names: _BqNames) -> HookResult | None:
     if not words or not names.may_run_bq(word=words[0]):
         return None
+    if has_brace_list(word=words[0]):
+        # `{bq,rm,ds.t}` carries its verb inside the word, unread (GH-2010).
+        return HookResult(message=_bq_write_message(detail=BQ_SHAPED_PROGRAM_DETAIL))
     result = _bq_call_verdict(args=words[1:])
     if result:
         return result
@@ -1164,7 +1259,7 @@ def _bq_letters_verdict(*, text: str, pattern: re.Pattern[str]) -> HookResult | 
     return None
 
 
-def _bq_units(*, command: str) -> list[tuple[str, bool]]:
+def _walked_units(*, command: str) -> list[tuple[str, bool]]:
     """Every unit ``command`` runs, with whether its output runs too.
 
     Joins the shared walk with DX004's own, which also reads shell ``-c``
@@ -1209,7 +1304,7 @@ def _unreadable_bq_unit_verdict(*, unit: str) -> HookResult | None:
         return result
     if _BQ_QUERY_POSITION_RE.search(unit):
         return HookResult(message=_bq_write_message(detail=BQ_UNTOKENIZABLE_DETAIL))
-    if _COMPUTED_POSITION_RE.search(unit) or bq_shaped_word_in(command=unit):
+    if _COMPUTED_POSITION_RE.search(unit) or shaped_word_in(command=unit, names=_BQ_NAMES):
         return HookResult(message=_bq_write_message(detail=BQ_SHAPED_PROGRAM_DETAIL))
     return None
 
@@ -1295,14 +1390,14 @@ def _pg_write_binary(parts: list[str]) -> str | None:
     """
     if _is_command_probe(parts=parts):
         return None
-    parts = strip_command_wrappers(parts=parts)
-    if not parts:
-        return None
-    binary = Path(parts[0]).name
-    if binary in _PG_WRITE_BINARIES:
-        return binary
-    if binary == _PG_RESTORE and _pg_restore_targets_database(parts[1:]):
-        return binary
+    for words in _program_readings(parts=parts):
+        if not words:
+            continue
+        binary = Path(words[0]).name
+        if binary in _PG_WRITE_BINARIES:
+            return binary
+        if binary == _PG_RESTORE and _pg_restore_targets_database(words[1:]):
+            return binary
     return None
 
 
@@ -1337,6 +1432,173 @@ def _pg_write_binaries_in(*, unit: str, budget: _WalkBudget) -> Iterator[str]:
                 yield binary
             # `GIT_PAGER='dropdb prod' git -p log` runs the assigned value.
             pending.extend((value, depth + 1) for value in _assigned_programs(parts=parts))
+
+
+# psql and every Postgres binary that may write, judged when a program
+# name is computed rather than spelled (GH-2010).
+_COMPUTED_TARGETS = frozenset({"psql"}) | _PG_BINARIES
+_COMPUTED_HINT_RE = re.compile(r"[$`?*\[{]")
+# A substitution masked out of a unit before it is lexed, so the program
+# word keeps its place and its literal text: `$(echo ps)ql` → `\x010\x01ql`.
+_MASK = "\x01"
+_MASKED_RE = re.compile(rf"{_MASK}(\d+){_MASK}")
+
+COMPUTED_PROGRAM_MSG = (
+    "BLOCKED by db safety hook: a program name here is computed (a "
+    "substitution, glob, brace list or variable) and may run `{binary}`, "
+    "so what it runs cannot be checked (GH-2010).\n"
+    f"Spell the program out, or use {DB_SH_PATH} for read-only queries."
+)
+
+
+def _may_compute_a_target(*, command: str) -> bool:
+    """The cheap gate: a computed word, and a target's letters somewhere."""
+    return bool(_COMPUTED_HINT_RE.search(command)) and bool(
+        names_spelled_by(text=command, names=_COMPUTED_TARGETS)
+    )
+
+
+@dataclass(frozen=True)
+class _MaskedUnit:
+    text: str
+    bodies: tuple[str, ...]
+
+    @classmethod
+    def of(cls, *, unit: str) -> _MaskedUnit:
+        """Raises :class:`_TooComplexError` when ``unit`` spells the mask
+        itself: a forged mask could name one body thousands of times."""
+        if _MASK in unit:
+            raise _TooComplexError("the command holds the substitution mask")
+        spans = substitution_spans(unit, include_backticks=True)
+        pieces: list[str] = []
+        bodies: list[str] = []
+        cursor = 0
+        for span in spans:
+            pieces.append(unit[cursor : span.start])
+            pieces.append(f"{_MASK}{len(bodies)}{_MASK}")
+            bodies.append(unit[span.start + span.opener : span.end - 1])
+            cursor = span.end
+        pieces.append(unit[cursor:])
+        return cls(text="".join(pieces), bodies=tuple(bodies))
+
+    def spelled(self, *, word: str) -> str:
+        """``word`` with each masked substitution put back as its body.
+
+        Raises :class:`_TooComplexError` past :data:`_MAX_PRINTED_CHARS`.
+        """
+        size = len(word) + sum(len(self.bodies[int(index)]) for index in _MASKED_RE.findall(word))
+        if size > _MAX_PRINTED_CHARS:
+            raise _TooComplexError("a computed program name too long to read")
+        return _MASKED_RE.sub(lambda match: f" {self.bodies[int(match.group(1))]} ", word)
+
+
+@dataclass
+class _ComputedNames:
+    """What one command assigns, for reading the names it computes."""
+
+    values: Values
+    budget: NameExpansionBudget = field(default_factory=NameExpansionBudget)
+    spelled_chars: int = 0
+
+    @classmethod
+    def of(cls, *, command: str) -> _ComputedNames:
+        return cls(values=assigned_values(text=without_shell_quoting(text=command)))
+
+    def target_run(self, *, words: list[str], unit: _MaskedUnit) -> str | None:
+        """The target ``words`` may run when its program is computed.
+
+        A substitution in the name is judged by its body and the literal
+        text around it, since its output cannot be read. pg_restore writes
+        only with ``-d``, so it counts only then.
+        """
+        if not words:
+            return None
+        program, args = words[0], words[1:]
+        tail = program.rpartition(_MASK)[2]
+        if _MASK in program and "/" in tail:
+            # `$(git rev-parse --show-toplevel)/bin/x` names only a directory
+            # by substitution; the program is the literal name after it.
+            found = self._expanded_targets(program=tail.rpartition("/")[2])
+        elif _MASK in program:
+            found = names_spelled_by(
+                text=self._spelled(word=program, unit=unit), names=_COMPUTED_TARGETS
+            )
+        elif _COMPUTED_HINT_RE.search(program):
+            found = self._expanded_targets(program=program)
+        else:
+            # A literal name is the direct checks' to judge, wrapper
+            # exemptions included.
+            return None
+        # A brace list carries pg_restore's options inside the word.
+        if (
+            _PG_RESTORE in found
+            and not has_brace_list(word=program)
+            and not _pg_restore_targets_database(args)
+        ):
+            found -= {_PG_RESTORE}
+        return min(found, default=None)
+
+    def _spelled(self, *, word: str, unit: _MaskedUnit) -> str:
+        """:meth:`_MaskedUnit.spelled`, charged to one budget for the whole
+        command: past :data:`_MAX_LEXED_CHARS` it raises."""
+        text = unit.spelled(word=word)
+        self.spelled_chars += len(text)
+        if self.spelled_chars > _MAX_LEXED_CHARS:
+            raise _TooComplexError("computed program names too long to read")
+        return text
+
+    def _expanded_targets(self, *, program: str) -> frozenset[str]:
+        """Which targets ``program`` may glob or expand to; most words are
+        ruled out by one pass over every target."""
+        if not self._may_be(program=program, names=_COMPUTED_TARGETS):
+            return frozenset()
+        return frozenset(
+            name
+            for name in _COMPUTED_TARGETS
+            if self._may_be(program=program, names=frozenset({name}))
+        )
+
+    def _may_be(self, *, program: str, names: frozenset[str]) -> bool:
+        return program_may_be(word=program, values=self.values, budget=self.budget, names=names)
+
+
+def _computed_target_in(*, unit: str, names: _ComputedNames) -> str | None:
+    """The target a computed program name in ``unit`` may run."""
+    masked = _MaskedUnit.of(unit=unit)
+    try:
+        segments = command_segments(command=masked.text)
+    except UntokenizableCommandError:
+        _cap_fallback(text=unit)
+        spelled = names_spelled_by(text=unit, names=_COMPUTED_TARGETS)
+        if spelled and _COMPUTED_POSITION_RE.search(unit):
+            return min(spelled)
+        shaped = (
+            name
+            for name in sorted(_COMPUTED_TARGETS)
+            if shaped_word_in(command=unit, names=frozenset({name}))
+        )
+        return next(shaped, None)
+    for segment in segments:
+        parts = list(segment.argv)
+        slots = [
+            *_program_readings(parts=parts),
+            *(split_tokens(command=value) for value in _assigned_programs(parts=parts)),
+        ]
+        for words in slots:
+            target = names.target_run(words=words, unit=masked)
+            if target:
+                return target
+    return None
+
+
+def _computed_target(*, command: str) -> str | None:
+    """The target any unit of ``command`` may run through a computed name."""
+    names = _ComputedNames.of(command=command)
+    for unit, _ in _walked_units(command=command):
+        target = _computed_target_in(unit=unit, names=names)
+        if target:
+            return target
+    return None
 
 
 class _WordRule(Protocol):
@@ -1426,8 +1688,9 @@ class SqlSafetyValidator(ValidatorBase):
             or "postgres://" in cmd
             or "postgresql://" in cmd
             or _names_bq(command=cmd)
-            or bq_shaped_word_in(command=cmd)
+            or shaped_word_in(command=cmd, names=_BQ_NAMES)
             or _PG_BINARY_PROBE.found_in(command=cmd)
+            or _may_compute_a_target(command=cmd)
             or _KEYSTROKE_RUNNER_PROBE.found_in(command=cmd)
             or bool(_SUBSTITUTED_VALUE_RE.search(cmd))
             or _runs_substitution(command=cmd)
@@ -1460,6 +1723,10 @@ class SqlSafetyValidator(ValidatorBase):
         if result:
             return result
 
+        result = self._check_computed_programs(command=command)
+        if result:
+            return result
+
         return self._check_sql_content(command=command)
 
     def _check_pg_write_binaries(self, *, command: str) -> HookResult | None:
@@ -1480,10 +1747,22 @@ class SqlSafetyValidator(ValidatorBase):
         )
         budget = _WalkBudget()
         try:
+            # DX004's own walk adds runners behind `FOO='a b'`, which the
+            # shared one does not skip (GH-2010). Only a command that may
+            # hold such an assignment pays for it. The streams above stay
+            # on the shared units, since more typing units would skip the
+            # reordered replays.
+            walked = (
+                tuple(unit for unit, _ in _walked_units(command=command))
+                if _UNSKIPPED_ASSIGNMENT_HINT_RE.search(command)
+                else ()
+            )
             binary = next(
                 (
                     binary
-                    for unit in (*units, *(stream.command for stream in streams))
+                    for unit in dict.fromkeys(
+                        (*units, *(stream.command for stream in streams), *walked)
+                    )
                     for binary in _pg_write_binaries_in(unit=unit, budget=budget)
                 ),
                 None,
@@ -1493,6 +1772,17 @@ class SqlSafetyValidator(ValidatorBase):
         if binary is None:
             return None
         return HookResult(message=PG_WRITE_BINARY_MSG.format(binary=binary))
+
+    def _check_computed_programs(self, *, command: str) -> HookResult | None:
+        """Refuse a computed program name that may run psql or a Postgres
+        write binary: ``$(echo ps)ql``, ``/usr/bin/p?ql``, ``{dropdb,x}``,
+        ``p${u}sql`` (GH-2010). Only adds refusals to the checks above."""
+        if not _may_compute_a_target(command=command):
+            return None
+        target = _computed_target(command=command)
+        if target is None:
+            return None
+        return HookResult(message=COMPUTED_PROGRAM_MSG.format(binary=target))
 
     def _check_bq(self, *, command: str) -> HookResult | None:
         """Judge every ``bq query`` the command runs, chained or nested (GH-1773).
@@ -1504,7 +1794,7 @@ class SqlSafetyValidator(ValidatorBase):
             return self._check_bq_calls(
                 command=command, names=_BqNames.of(command=command, names_bq=True)
             )
-        if bq_shaped_word_in(command=command):
+        if shaped_word_in(command=command, names=_BQ_NAMES):
             return self._check_bq_shaped_programs(
                 command=command, names=_BqNames.of(command=command, names_bq=False)
             )
@@ -1515,7 +1805,7 @@ class SqlSafetyValidator(ValidatorBase):
         if _BQ_RC_NAME_RE.search(stripped) or _BQ_RC_TEXT_RE.search(stripped):
             return HookResult(message=_bq_write_message(detail=BQ_FLAG_FILE_DETAIL))
         try:
-            units = _bq_units(command=command)
+            units = _walked_units(command=command)
         except _TooComplexError:
             return HookResult(message=TOO_COMPLEX_MSG)
         if _exports_a_computed_name(text=command):
@@ -1532,14 +1822,14 @@ class SqlSafetyValidator(ValidatorBase):
         """Judge a program that globs or expands to bq where no word names
         it: ``/usr/bin/b? rm ds.t``, ``p=b; q=q; $p$q rm ds.t`` (GH-2019)."""
         try:
-            units = _bq_units(command=command)
+            units = _walked_units(command=command)
         except _TooComplexError:
             return HookResult(message=TOO_COMPLEX_MSG)
         for unit, _ in units:
             try:
                 segments = command_segments(command=unit)
             except UntokenizableCommandError:
-                if bq_shaped_word_in(command=unit):
+                if shaped_word_in(command=unit, names=_BQ_NAMES):
                     return HookResult(message=_bq_write_message(detail=BQ_SHAPED_PROGRAM_DETAIL))
                 continue
             for segment in segments:
