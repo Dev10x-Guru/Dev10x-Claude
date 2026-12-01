@@ -62,6 +62,15 @@ from dev10x.core.domain.rules.read_only_sql import (
 from dev10x.core.domain.rules.read_only_sql import (
     validate_read_only_sql as _validate_sql,
 )
+from dev10x.core.validators._bq_names import (
+    NameExpansionBudget,
+    Values,
+    assigned_values,
+    bq_shaped_word_in,
+    bq_starts_a_word,
+    decoded_escapes,
+    program_may_be_bq,
+)
 from dev10x.core.validators.base import ValidatorBase
 
 POSTGRES_CONN_RE = re.compile(r"postgres(?:ql)?://[^'\"\s]+:[^@'\"\s]+@[a-zA-Z0-9._-]+")
@@ -236,7 +245,17 @@ _BQ_QUERY_BOOLEAN_FLAGS = _BQ_GLOBAL_BOOLEAN_FLAGS | {
 # Ways to hand bq flags the command line does not show. absl here has no
 # `--fromenv`, but an absl that does would read `FLAGS_*` variables.
 _BQ_FLAG_FILE_FLAGS = frozenset({"--flagfile", "--bigqueryrc", "--fromenv", "--tryfromenv"})
-_BQ_RC_NAME_RE = re.compile(r"BIGQUERYRC|(?<![\w${])(?:HOME|FLAGS_\w*)\b")
+# A dashed word may carry the name glued to a short option: `-OHOME=x`.
+_BQ_RC_NAME_RE = re.compile(
+    r"BIGQUERYRC|(?<![\w${])(?:HOME|FLAGS_\w*)\b|(?<!\S)-\S*?(?:HOME|FLAGS_)"
+)
+# What the bare-word pattern above skips: `${HOME:=x}` and `${HOME[0]:=x}`
+# assign, and `{HOME,X}=x` brace-expands to an assignment (GH-2019).
+_BQ_RC_TEXT_RE = re.compile(
+    r"\$\{(?:HOME|FLAGS_\w*)(?::?=|\[)|(?<!\$)\{(?:HOME|FLAGS_\w*),|,(?:HOME|FLAGS_\w*)[,}]"
+)
+_BUILTIN_WORD_RE = re.compile(r"(?<![\w./-])builtin\s+(?:--\s+)?")
+_LOOSE_CONTEXT_RE = re.compile(r"[$`]|[<>]\(")
 _EXPORTING_BUILTINS = frozenset({"export", "declare", "typeset", "readonly", "local", "env"})
 _COMPUTED_WORD_RE = re.compile(r"[$`]")
 _SIMPLE_COMMAND_END_RE = re.compile(r"[;&|\n]")
@@ -254,6 +273,9 @@ BQ_FLAG_FILE_DETAIL = (
 BQ_NO_VERB_DETAIL = "no bq command could be read from text the hook cannot split."
 BQ_COMPUTED_PROGRAM_DETAIL = (
     "a substitution prints `bq`, so the program the command runs cannot be read."
+)
+BQ_SHAPED_PROGRAM_DETAIL = (
+    "a program name in text the hook cannot split may glob or expand to `bq`."
 )
 
 BQ_STDIN_MSG = (
@@ -499,6 +521,7 @@ _MAX_LEXED_CHARS = 256 * 1024
 _MAX_DEPTH = 32
 _MAX_OPERAND_SUFFIXES = 64
 _MAX_FALLBACK_CHARS = 4 * 1024
+_MAX_PRINTED_CHARS = 64 * 1024
 
 TOO_COMPLEX_MSG = (
     "BLOCKED: this command is too complex for DX004 to judge: it nests more "
@@ -978,11 +1001,37 @@ def _bq_call_verdict(*, args: list[str]) -> HookResult | None:
     return None
 
 
-def _check_bq_segment(*, parts: list[str]) -> HookResult | None:
-    """Judge one segment that runs ``bq``, or a program whose name is
-    computed (``$p rm ds.t``) in a command that names bq."""
+@dataclass
+class _BqNames:
+    """What one command tells about the programs it may run as bq."""
+
+    command: str
+    names_bq: bool
+    values: Values
+    budget: NameExpansionBudget = field(default_factory=NameExpansionBudget)
+
+    @classmethod
+    def of(cls, *, command: str, names_bq: bool) -> _BqNames:
+        return cls(
+            command=command,
+            names_bq=names_bq,
+            values=assigned_values(text=without_shell_quoting(text=command)),
+        )
+
+    def may_run_bq(self, *, word: str) -> bool:
+        """``bq`` itself; any computed name in a command that names bq; or a
+        glob or expansion that spells bq (GH-2019)."""
+        if Path(word).name == "bq":
+            return True
+        if self.names_bq and _COMPUTED_WORD_RE.search(word):
+            return True
+        return program_may_be_bq(word=word, values=self.values, budget=self.budget)
+
+
+def _check_bq_segment(*, parts: list[str], names: _BqNames) -> HookResult | None:
+    """Judge one segment whose program may be bq."""
     words = strip_command_wrappers(parts=parts)
-    if not words or not (Path(words[0]).name == "bq" or _COMPUTED_WORD_RE.search(words[0])):
+    if not words or not names.may_run_bq(word=words[0]):
         return None
     result = _bq_call_verdict(args=words[1:])
     if result:
@@ -1020,12 +1069,43 @@ def _exports_a_computed_name(*, text: str) -> bool:
 def _prints_bq(*, units: list[tuple[str, bool]]) -> bool:
     """True when a substitution's output may name bq as a program:
     ``$(echo bq) rm ds.t`` (GH-1633). A body that runs bq itself is judged
-    as a call instead."""
-    return any(
-        _BQ_WORD_RE.search(without_shell_quoting(text=body)) and not _BQ_POSITION_RE.search(body)
-        for unit, _ in units
-        for body in substitution_bodies(unit, include_backticks=True)
+    as a call instead.
+
+    The position regex is super-linear on wrapper runs (``ssh -o a -o a``),
+    so a body past :data:`_MAX_FALLBACK_CHARS`, or bodies past
+    :data:`_MAX_PRINTED_CHARS` in all, raise :class:`_TooComplexError`.
+    """
+    scanned = 0
+    for unit, _ in units:
+        for body in substitution_bodies(unit, include_backticks=True):
+            scanned += len(body)
+            if len(body) > _MAX_FALLBACK_CHARS or scanned > _MAX_PRINTED_CHARS:
+                raise _TooComplexError("substitution too long to read for bq")
+            if _BQ_POSITION_RE.search(body):
+                continue
+            if any(
+                _BQ_WORD_RE.search(without_shell_quoting(text=text))
+                for text in _with_escapes_decoded(text=body)
+            ):
+                return True
+    return False
+
+
+def _with_escapes_decoded(*, text: str) -> tuple[str, ...]:
+    """``text``, and the text printf would print from it (GH-2019)."""
+    return (text, decoded_escapes(text=text)) if "\\" in text else (text,)
+
+
+def _names_bq(*, command: str) -> bool:
+    """Whether ``command`` names bq: as a word, through printf escapes, or
+    anywhere at all where an expansion or keystrokes can rebuild a name
+    from part of a word (``x=abq; ${x:1}``) (GH-2019)."""
+    if any(bq_starts_a_word(text=text) for text in _with_escapes_decoded(text=command)):
+        return True
+    loose = bool(_LOOSE_CONTEXT_RE.search(command)) or _KEYSTROKE_RUNNER_PROBE.found_in(
+        command=command
     )
+    return loose and _BQ_PROBE.found_in(command=command)
 
 
 def _bq_letter_words(*, text: str, start: int) -> list[str] | None:
@@ -1090,17 +1170,25 @@ def _bq_units(*, command: str) -> list[tuple[str, bool]]:
     Joins the shared walk with DX004's own, which also reads shell ``-c``
     strings, heredocs and git's exec forms (GH-2005).
     """
-    units = dict.fromkeys((unit, False) for unit in command_units(command=command))
-    units.update(
-        dict.fromkeys(
-            (unit.text, unit.opaque) for unit in _psql_units(command=command, budget=_WalkBudget())
+    walked = [command]
+    if _BUILTIN_WORD_RE.search(command):
+        # `builtin eval '…'` and `builtin $p` run what follows (GH-2019).
+        walked.append(_BUILTIN_WORD_RE.sub("", command))
+    units: dict[tuple[str, bool], None] = {}
+    for text in walked:
+        units.update(dict.fromkeys((unit, False) for unit in command_units(command=text)))
+        units.update(
+            dict.fromkeys(
+                (unit.text, unit.opaque)
+                for unit in _psql_units(command=text, budget=_WalkBudget())
+            )
         )
-    )
     return list(units)
 
 
 _BQ_PROBE = ProgramProbe.for_program(program="bq")
 _BQ_POSITION_RE = command_position_re(program="bq")
+_COMPUTED_POSITION_RE = command_position_re(program=r"[$`]", word_end=False)
 
 # Fail-closed fallback for a unit the segmenter cannot tokenize: a `bq`
 # call in command position that names the `query` subcommand.
@@ -1108,6 +1196,23 @@ _BQ_QUERY_POSITION_RE = re.compile(command_position_re(program="bq").pattern + r
 BQ_UNTOKENIZABLE_DETAIL = (
     "`bq query` could not be tokenized, so its flags cannot be checked for a write."
 )
+
+
+def _unreadable_bq_unit_verdict(*, unit: str) -> HookResult | None:
+    """Judge a unit the lexer cannot split, in a command that names bq.
+
+    A computed program there (``p=bq; $p rm ds.t; echo '``) cannot be
+    read, so it is refused like ``bq … query`` (GH-2019).
+    """
+    result = _bq_letters_verdict(text=unit, pattern=_BQ_POSITION_RE)
+    if result:
+        return result
+    if _BQ_QUERY_POSITION_RE.search(unit):
+        return HookResult(message=_bq_write_message(detail=BQ_UNTOKENIZABLE_DETAIL))
+    if _COMPUTED_POSITION_RE.search(unit) or bq_shaped_word_in(command=unit):
+        return HookResult(message=_bq_write_message(detail=BQ_SHAPED_PROGRAM_DETAIL))
+    return None
+
 
 # Postgres client binaries that write a cluster without any SQL keyword
 # reaching this validator (GH-1732). Each is the CLI twin of a statement
@@ -1320,7 +1425,8 @@ class SqlSafetyValidator(ValidatorBase):
             or "psycopg2" in cmd
             or "postgres://" in cmd
             or "postgresql://" in cmd
-            or _BQ_PROBE.found_in(command=cmd)
+            or _names_bq(command=cmd)
+            or bq_shaped_word_in(command=cmd)
             or _PG_BINARY_PROBE.found_in(command=cmd)
             or _KEYSTROKE_RUNNER_PROBE.found_in(command=cmd)
             or bool(_SUBSTITUTED_VALUE_RE.search(cmd))
@@ -1394,9 +1500,19 @@ class SqlSafetyValidator(ValidatorBase):
         A unit the segmenter cannot tokenize fails closed when it names
         ``bq … query`` in command position; skipping it was the evasion.
         """
-        if not _BQ_PROBE.found_in(command=command):
-            return None
-        if _BQ_RC_NAME_RE.search(without_shell_quoting(text=command)):
+        if _names_bq(command=command):
+            return self._check_bq_calls(
+                command=command, names=_BqNames.of(command=command, names_bq=True)
+            )
+        if bq_shaped_word_in(command=command):
+            return self._check_bq_shaped_programs(
+                command=command, names=_BqNames.of(command=command, names_bq=False)
+            )
+        return None
+
+    def _check_bq_calls(self, *, command: str, names: _BqNames) -> HookResult | None:
+        stripped = without_shell_quoting(text=command)
+        if _BQ_RC_NAME_RE.search(stripped) or _BQ_RC_TEXT_RE.search(stripped):
             return HookResult(message=_bq_write_message(detail=BQ_FLAG_FILE_DETAIL))
         try:
             units = _bq_units(command=command)
@@ -1407,31 +1523,53 @@ class SqlSafetyValidator(ValidatorBase):
         if _prints_bq(units=units):
             return HookResult(message=_bq_write_message(detail=BQ_COMPUTED_PROGRAM_DETAIL))
         for unit, opaque in units:
-            result = self._check_bq_unit(unit=unit, opaque=opaque)
+            result = self._check_bq_unit(unit=unit, opaque=opaque, names=names)
             if result:
                 return result
         return None
 
-    def _check_bq_unit(self, *, unit: str, opaque: bool) -> HookResult | None:
+    def _check_bq_shaped_programs(self, *, command: str, names: _BqNames) -> HookResult | None:
+        """Judge a program that globs or expands to bq where no word names
+        it: ``/usr/bin/b? rm ds.t``, ``p=b; q=q; $p$q rm ds.t`` (GH-2019)."""
+        try:
+            units = _bq_units(command=command)
+        except _TooComplexError:
+            return HookResult(message=TOO_COMPLEX_MSG)
+        for unit, _ in units:
+            try:
+                segments = command_segments(command=unit)
+            except UntokenizableCommandError:
+                if bq_shaped_word_in(command=unit):
+                    return HookResult(message=_bq_write_message(detail=BQ_SHAPED_PROGRAM_DETAIL))
+                continue
+            for segment in segments:
+                result = _check_bq_segment(parts=list(segment.argv), names=names)
+                if result:
+                    return result
+        return None
+
+    def _check_bq_unit(self, *, unit: str, opaque: bool, names: _BqNames) -> HookResult | None:
+        # A unit can hold text the raw command only spells in escapes:
+        # `bash -c $'HO\x4dE=x bq ls'` (GH-2019).
+        stripped = without_shell_quoting(text=unit)
+        if _BQ_RC_NAME_RE.search(stripped) or _BQ_RC_TEXT_RE.search(stripped):
+            return HookResult(message=_bq_write_message(detail=BQ_FLAG_FILE_DETAIL))
         if opaque:
-            result = _bq_letters_verdict(text=unit, pattern=_BQ_WORD_RE)
-            if result:
-                return result
+            for text in _with_escapes_decoded(text=unit):
+                result = _bq_letters_verdict(text=text, pattern=_BQ_WORD_RE)
+                if result:
+                    return result
         try:
             segments = command_segments(command=unit)
         except UntokenizableCommandError:
             if len(unit) > _MAX_FALLBACK_CHARS:
                 return HookResult(message=TOO_COMPLEX_MSG)
-            result = _bq_letters_verdict(text=unit, pattern=_BQ_POSITION_RE)
-            if result:
-                return result
-            if _BQ_QUERY_POSITION_RE.search(unit):
-                return HookResult(message=_bq_write_message(detail=BQ_UNTOKENIZABLE_DETAIL))
-            return None
+            return _unreadable_bq_unit_verdict(unit=unit)
         for segment in segments:
-            if _assigns_a_computed_name(parts=list(segment.argv)):
+            parts = list(segment.argv)
+            if _assigns_a_computed_name(parts=parts):
                 return HookResult(message=_bq_write_message(detail=BQ_FLAG_FILE_DETAIL))
-            result = _check_bq_segment(parts=list(segment.argv))
+            result = _check_bq_segment(parts=parts, names=names)
             if result:
                 return result
         return None

@@ -303,14 +303,12 @@ class TestBigQueryReadOnly:
     ) -> None:
         assert validator.should_run(inp=_make_input(command="ls bqfiles")) is False
 
-    def test_word_ending_in_bq_wakes_the_probe_but_blocks_nothing(
+    def test_word_ending_in_bq_does_not_wake_the_probe(
         self, validator: SqlSafetyValidator
     ) -> None:
-        """GH-1798: no leading boundary, so `-c'bq …'` is not missed."""
-        inp = _make_input(command="ls abq-files")
-
-        assert validator.should_run(inp=inp) is True
-        assert validator.validate(inp=inp) is None
+        """GH-2019: `abq` names another program; `-c'bq …'` still wakes it."""
+        assert validator.should_run(inp=_make_input(command="ls abq-files")) is False
+        assert validator.should_run(inp=_make_input(command="su u -c'bq ls'")) is True
 
     @pytest.mark.parametrize(
         "command",
