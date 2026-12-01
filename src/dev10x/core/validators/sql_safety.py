@@ -20,7 +20,7 @@ import os
 import re
 import shlex
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import ClassVar, Protocol
 
@@ -31,6 +31,7 @@ from dev10x.core.domain.common.bash_tokens import (
     SUBSTITUTION_WORD,
     CommandSegment,
     CommandTooComplexError,
+    ExpansionBudget,
     ProgramProbe,
     UntokenizableCommandError,
     command_position_re,
@@ -41,6 +42,7 @@ from dev10x.core.domain.common.bash_tokens import (
     process_substitution_bodies,
     runner_commands,
     runs_script_output,
+    screen_budget,
     shell_command_strings,
     shell_stdin_scripts,
     split_tokens,
@@ -522,10 +524,14 @@ def _cap_fallback(*, text: str) -> None:
 
 @dataclass
 class _WalkBudget:
-    """Units and characters one DX004 check has expanded so far."""
+    """Units and characters one DX004 check has expanded so far.
+
+    ``screen`` is the screen keys the whole check may read (GH-2017).
+    """
 
     units: int = 0
     chars: int = 0
+    screen: ExpansionBudget = field(default_factory=screen_budget)
 
     def charge(self, *, text: str, depth: int) -> None:
         self.units += 1
@@ -619,7 +625,9 @@ def _psql_units(*, command: str, budget: _WalkBudget) -> Iterator[_PsqlUnit]:
         yield _PsqlUnit(text=unit, segments=segments, opaque=opaque)
         pending.extend(
             (stream.command, stream.opaque, child)
-            for stream in typed_stream(segments=[segment.argv for segment in segments])
+            for stream in typed_stream(
+                segments=[segment.argv for segment in segments], screen_budget=budget.screen
+            )
         )
         runs_output = False
         computes_value = False
@@ -631,7 +639,7 @@ def _psql_units(*, command: str, budget: _WalkBudget) -> Iterator[_PsqlUnit]:
                     (wrapped, False, child) for wrapped in _host_wrapped_commands(parts=parts)
                 )
                 continue
-            nested = runner_commands(parts=parts)
+            nested = runner_commands(parts=parts, screen_budget=budget.screen)
             slots = [
                 *(candidate.command for candidate in nested),
                 *_assigned_programs(parts=parts),
@@ -1275,7 +1283,7 @@ def _walk_verdict(*, command: str, word_rule: _WordRule, budget: _WalkBudget) ->
                 return HookResult(message=DIRECT_PSQL_MSG)
     # Keystrokes typed from several units (`tmux send-keys ps; eval
     # "tmux send-keys ql Enter"`) are replayed across them (GH-2001).
-    for stream in typed_streams(units=list(segmented.values())):
+    for stream in typed_streams(units=list(segmented.values()), screen_budget=budget.screen):
         stream_unit = _PsqlUnit(text=stream.command, segments=None, opaque=stream.opaque)
         if _spells_psql(unit=stream_unit):
             return HookResult(message=DIRECT_PSQL_MSG)

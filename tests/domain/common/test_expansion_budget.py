@@ -21,8 +21,10 @@ from dev10x.core.domain.common.bash_tokens import (
     ProgramProbe,
     command_segments,
     is_simple_command,
+    runner_commands,
     strip_command_wrappers,
     tagged_command_units,
+    typed_stream,
 )
 from dev10x.core.domain.events.hook_input import HookResult
 from dev10x.core.hooks.hook_transport import select_result
@@ -50,6 +52,16 @@ def _screen_register(*, size: int) -> str:
     return "screen -X " + _repeated(piece="register ", size=size) + "psql"
 
 
+def _screen_stages_stuff(*, size: int) -> str:
+    """Every stacked `screen` stage re-reads the same payload (GH-2017 round 3).
+
+    Spaced, so DX014's separate long-word regex cost (#2027) stays out of
+    the whole-hook timing.
+    """
+    head = "screen " * 63 + "-X stuff '"
+    return head + _repeated(piece="x ", size=size - len(head) - 1) + "'"
+
+
 def _nested_groups(*, size: int) -> str:
     depth = size // len("(a; ) >f")
     return "(a; " * depth + "x" + ") >f" * depth
@@ -71,6 +83,7 @@ _CASES: dict[str, tuple[Callable[..., str], Callable[..., None]]] = {
     "screen-eval": (_screen_eval, _units),
     "screen-stuff": (_screen_stuff, _units),
     "screen-register": (_screen_register, _units),
+    "screen-stages-stuff": (_screen_stages_stuff, _units),
     "env-chain": (lambda *, size: _repeated(piece="env ", size=size) + "ls", _wrappers),
     "sudo-chain-walk": (lambda *, size: _repeated(piece="sudo ", size=size) + "eval x", _units),
     "nested-groups": (_nested_groups, _segments),
@@ -150,6 +163,34 @@ def test_wrapper_stages_are_counted_before_they_are_copied() -> None:
 
 def test_wrapper_stages_at_the_cap_are_stripped() -> None:
     assert strip_command_wrappers(parts=["env"] * MAX_WRAPPER_STAGES + ["ls"]) == ["ls"]
+
+
+def test_stacked_screen_stages_share_one_runner_budget() -> None:
+    parts = _screen_stages_stuff(size=16 * _KIB).split()
+
+    with pytest.raises(CommandTooComplexError):
+        runner_commands(parts=parts)
+
+
+def test_stacked_screen_stages_share_one_keystroke_budget() -> None:
+    parts = _screen_stages_stuff(size=16 * _KIB).split()
+
+    with pytest.raises(CommandTooComplexError):
+        typed_stream(segments=[parts])
+
+
+def test_one_budget_spans_every_unit_of_a_walk() -> None:
+    """Segments each under the cap still add up against one command budget."""
+    segment = "screen screen screen -X stuff '" + "x" * 16 * _KIB + "'"
+
+    with pytest.raises(CommandTooComplexError):
+        tagged_command_units(command="; ".join([segment] * 4))
+
+
+def test_one_large_screen_payload_is_still_read() -> None:
+    parts = ["screen", "-X", "stuff", "x" * 100 * _KIB + "psql"]
+
+    assert runner_commands(parts=parts)[0].command.endswith("psql")
 
 
 def test_redirected_groups_under_the_cap_keep_every_redirect() -> None:
