@@ -11,6 +11,7 @@ from dev10x.core.domain import HookResult
 from dev10x.core.validators import sql_safety
 from dev10x.core.validators.sql_safety import SqlSafetyValidator
 from tests.fakers import BashHookInputFaker
+from tests.work_reference import WORK_FACTOR, timed_against_reference
 
 # Generous: the hook is killed at 10 s, and a killed hook is not a block.
 _FAST_ENOUGH_SECONDS = 1.0
@@ -1640,10 +1641,13 @@ class TestExpansionCaps:
     @pytest.mark.parametrize("size", [100, 1000, 5000])
     def test_nested_container_clis_are_blocked_quickly(self, size: int) -> None:
         """GH-2017: each suffix opening another container CLI expands again."""
-        result, elapsed = _timed_validate(command="docker run" + " docker" * size + " dropdb x")
+        command = "docker run" + " docker" * size + " dropdb x"
+
+        with timed_against_reference() as timing:
+            result = SqlSafetyValidator().validate(inp=_make_input(command=command))
 
         assert result is not None
-        assert elapsed < _FAST_ENOUGH_SECONDS
+        assert timing.references < WORK_FACTOR
 
     def test_walk_cap_blocks_the_runner_walk_too(self) -> None:
         """DX004's own walk reaches the shared container expander too."""
