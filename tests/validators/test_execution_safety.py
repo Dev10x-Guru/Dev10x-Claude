@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import time
 from pathlib import Path
 
 import pytest
@@ -16,6 +15,7 @@ from dev10x.core.validators.execution_safety import (
     ExecutionSafetyValidator,
 )
 from tests.fakers import BashHookInputFaker
+from tests.work_reference import WORK_FACTOR, timed_against_reference
 
 
 def _make_input(*, command: str) -> BashHookInputFaker:
@@ -1169,10 +1169,10 @@ class TestExpansionBudget:
     @pytest.mark.parametrize("size", [1000, 5000])
     def test_nested_container_clis_are_blocked_quickly(self, size: int) -> None:
         command = "docker run" + " docker" * size + " python -c x"
-        start = time.perf_counter()
 
-        result = ExecutionSafetyValidator().validate(inp=_make_input(command=command))
+        with timed_against_reference() as timing:
+            result = ExecutionSafetyValidator().validate(inp=_make_input(command=command))
 
         assert result is not None
         assert result.message == TOO_COMPLEX_MSG
-        assert time.perf_counter() - start < 1.0
+        assert timing.references < WORK_FACTOR

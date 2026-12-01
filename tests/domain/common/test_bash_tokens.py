@@ -38,6 +38,7 @@ from dev10x.core.domain.common.bash_tokens import (
     typed_stream,
     typed_streams,
 )
+from tests.work_reference import WORK_FACTOR, timed_against_reference
 
 
 class TestStripCommandWrappers:
@@ -1074,10 +1075,10 @@ class TestTaggedCommandUnits:
 
 
 def _timed_units(*, command: str) -> float:
-    start = time.perf_counter()
-    with pytest.raises(CommandTooComplexError):
+    """References of linear work the refusal took (see tests/work_reference.py)."""
+    with timed_against_reference() as timing, pytest.raises(CommandTooComplexError):
         tagged_command_units(command=command)
-    return time.perf_counter() - start
+    return timing.references
 
 
 class TestExpansionBudget:
@@ -1088,22 +1089,22 @@ class TestExpansionBudget:
     def test_nested_container_clis_raise_quickly(self, runner: str, size: int) -> None:
         command = runner + f" {runner.split()[0]}" * size + " dropdb x"
 
-        assert _timed_units(command=command) < 1.0
+        assert _timed_units(command=command) < WORK_FACTOR
 
     def test_deep_substitutions_raise_quickly(self) -> None:
         command = "echo " + "$(echo " * 3000 + "x" + ")" * 3000
 
-        assert _timed_units(command=command) < 1.0
+        assert _timed_units(command=command) < WORK_FACTOR
 
     def test_many_nested_units_raise(self) -> None:
         command = "; ".join(f"eval 'echo {i}'" for i in range(MAX_NESTED_UNITS + 1))
 
-        assert _timed_units(command=command) < 1.0
+        assert _timed_units(command=command) < WORK_FACTOR
 
     def test_long_container_suffixes_raise_before_they_are_built(self) -> None:
         command = "docker run " + " ".join(["x" * 4096] * 64)
 
-        assert _timed_units(command=command) < 1.0
+        assert _timed_units(command=command) < WORK_FACTOR
 
     @pytest.mark.parametrize(
         "command",
@@ -1126,11 +1127,11 @@ class TestExpansionBudget:
     def test_many_substitutions_segment_in_linear_time(self, piece: str) -> None:
         """GH-2017: the holder's argv was rebuilt on every substitution."""
         command = piece * (64 * 1024 // len(piece))
-        start = time.perf_counter()
 
-        command_segments(command=command)
+        with timed_against_reference() as timing:
+            command_segments(command=command)
 
-        assert time.perf_counter() - start < 1.0
+        assert timing.references < WORK_FACTOR
 
     @pytest.mark.parametrize(
         "piece",
@@ -1156,12 +1157,11 @@ class TestExpansionBudget:
     )
     def test_runner_chains_expand_or_refuse_quickly(self, piece: str) -> None:
         command = piece * (64 * 1024 // len(piece)) + "psql"
-        start = time.perf_counter()
 
-        with contextlib.suppress(CommandTooComplexError):
+        with timed_against_reference() as timing, contextlib.suppress(CommandTooComplexError):
             tagged_command_units(command=command)
 
-        assert time.perf_counter() - start < 1.0
+        assert timing.references < WORK_FACTOR
 
     @pytest.mark.parametrize("piece", ["screen ", "sudo screen "])
     def test_wrapper_stages_past_the_cap_raise(self, piece: str) -> None:
