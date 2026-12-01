@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,7 @@ from dev10x.core.validators.execution_safety import (
     PYTHON3_INLINE_MSG,
     SHELL_INTERP_MSG,
     SHELL_WRITE_MSG,
+    TOO_COMPLEX_MSG,
     ExecutionSafetyValidator,
 )
 from tests.fakers import BashHookInputFaker
@@ -1159,3 +1161,18 @@ class TestExtraRunners:
     )
     def test_allows(self, validator: ExecutionSafetyValidator, command: str) -> None:
         assert validator.validate(inp=_make_input(command=command)) is None
+
+
+class TestExpansionBudget:
+    """GH-2017: a command too nested to expand in time is blocked, fast."""
+
+    @pytest.mark.parametrize("size", [1000, 5000])
+    def test_nested_container_clis_are_blocked_quickly(self, size: int) -> None:
+        command = "docker run" + " docker" * size + " python -c x"
+        start = time.perf_counter()
+
+        result = ExecutionSafetyValidator().validate(inp=_make_input(command=command))
+
+        assert result is not None
+        assert result.message == TOO_COMPLEX_MSG
+        assert time.perf_counter() - start < 1.0

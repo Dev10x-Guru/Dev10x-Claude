@@ -9,6 +9,8 @@ from dev10x.core.domain.common.bash_tokens import (
     ENV_VAR_RE,
     GIT_C_DIR_RE,
     GIT_C_PREFIX_RE,
+    MAX_NESTED_UNITS,
+    CommandTooComplexError,
     NestedCommand,
     ProgramProbe,
     Redirect,
@@ -1067,6 +1069,56 @@ class TestTaggedCommandUnits:
         assert [unit.command for unit in tagged_command_units(command=command)] == list(
             command_units(command=command)
         )
+
+
+def _timed_units(*, command: str) -> float:
+    start = time.perf_counter()
+    with pytest.raises(CommandTooComplexError):
+        tagged_command_units(command=command)
+    return time.perf_counter() - start
+
+
+class TestExpansionBudget:
+    """GH-2017: the shared walk is bounded and fails closed, never slow."""
+
+    @pytest.mark.parametrize("size", [1000, 5000])
+    @pytest.mark.parametrize("runner", ["docker run", "kubectl exec", "podman exec"])
+    def test_nested_container_clis_raise_quickly(self, runner: str, size: int) -> None:
+        command = runner + f" {runner.split()[0]}" * size + " dropdb x"
+
+        assert _timed_units(command=command) < 1.0
+
+    def test_deep_substitutions_raise_quickly(self) -> None:
+        command = "echo " + "$(echo " * 3000 + "x" + ")" * 3000
+
+        assert _timed_units(command=command) < 1.0
+
+    def test_many_nested_units_raise(self) -> None:
+        command = "; ".join(f"eval 'echo {i}'" for i in range(MAX_NESTED_UNITS + 1))
+
+        assert _timed_units(command=command) < 1.0
+
+    def test_long_container_suffixes_raise_before_they_are_built(self) -> None:
+        command = "docker run " + " ".join(["x" * 4096] * 64)
+
+        assert _timed_units(command=command) < 1.0
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "docker run img " + " ".join(f"arg{i}" for i in range(200)),
+            "kubectl exec pod -- bash -c '" + "x" * 200_000 + "'",
+            "echo " + "x" * 2_000_000,
+            "; ".join(f"eval 'echo {i}'" for i in range(MAX_NESTED_UNITS)),
+        ],
+        ids=["many-container-args", "long-script", "long-root", "units-at-cap"],
+    )
+    def test_ordinary_commands_stay_under_the_caps(self, command: str) -> None:
+        assert tagged_command_units(command=command)[0].command == command
+
+    def test_is_not_a_value_error(self) -> None:
+        """Callers skip a ValueError (untokenizable), which would fail open."""
+        assert not issubclass(CommandTooComplexError, ValueError)
 
 
 class TestEnvVarRe:
