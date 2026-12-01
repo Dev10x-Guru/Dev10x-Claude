@@ -270,7 +270,7 @@ turn are the most precious resources on site:
    morning report — confirm every `roster.md` row against the tracker
    first, since a rendering is not evidence. Optional HTML artifact
    alongside the markdown, never a gate:
-   [`../../references/html-artifact-reporting.md`](../../references/html-artifact-reporting.md).
+   [`references/html-artifact-reporting.md`](../../../../references/html-artifact-reporting.md).
 3. **Self-audit:** collect every prompted, denied, or hook-blocked
    command from the night; run `Skill(dev10x:diag-friction)` on each;
    file upstream issues for the structural ones. Queue

@@ -682,7 +682,7 @@ judgement, so check for one before reporting:
 - **Answered, rule not yet applied, or answered as
   deliberately-advisory** — the repo carries an ADR or equivalent
   recording the decision (in this repo,
-  [ADR-0024](../../docs/adr/0024-required-status-checks-on-develop.md)).
+  [ADR-0024](../../../../docs/adr/0024-required-status-checks-on-develop.md)).
   Cite it in the post-merge report and move on. Re-raising a recorded
   decision as a fresh finding is the failure mode this paragraph
   exists to stop — it cost a slot in three consecutive bundles.

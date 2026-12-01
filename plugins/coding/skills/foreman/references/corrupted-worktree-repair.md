@@ -65,7 +65,7 @@ Ranked by cost, cheapest first. Stop at the first one that applies.
 Recovering truncated files means `git restore <paths>` (equivalently
 `git checkout HEAD -- <paths>`), and both spellings sit inside the
 deny rail that protects uncommitted work — see
-[`../../diag-friction/references/deny-rail-vs-approval-gate.md`](../../diag-friction/references/deny-rail-vs-approval-gate.md)
+[`skills/diag-friction/references/deny-rail-vs-approval-gate.md`](../../../../../skills/diag-friction/references/deny-rail-vs-approval-gate.md)
 § `git restore` is inside the rail. The rail is not defeated by the fact
 that this instance is repair rather than discard; that is a judgment
 about intent, and the rail deliberately does not read intent.

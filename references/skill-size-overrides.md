@@ -11,14 +11,24 @@ most of it — to `skills/foreman/references/` and leave a pointer.
 
 ## Overrides
 
-- `work-on` (1191 lines) — 4-phase adaptive orchestrator with
-  5 complete play definitions and subagent dispatch patterns
-- `skill-audit` (1042 lines) — multi-wave audit with per-skill
-  behavioral analysis patterns
-- `fanout` (~737 lines instructions) — native-Agent swarm
+- `work-on` (~2770 lines instructions, GH-2016) — 4-phase adaptive
+  orchestrator with 5 complete play definitions and subagent dispatch
+  patterns
+- `skill-audit` (~1445 lines instructions) — multi-wave audit with
+  per-skill behavioral analysis patterns
+- `gh-pr-request-review` (~456 lines, GH-2016) — gate resolution, the
+  stand-by widget and the approval-state and draft-state pre-flights
+  all decide whether a request is sent, so they stay inline. Split
+  plan: move § Reviewer Resolution's config format and § Notes (team
+  request 422 fallback) to `references/` first
+- `gh-pr-respond` (~1400 lines instructions, GH-2016) — the preambles,
+  delegation mandate and the single-comment and batch modes share one
+  gate contract. Split plan: move § Mode A and § Mode B to separate
+  `references/` files first, keeping the gates and preambles inline
+- `fanout` (~1575 lines instructions) — native-Agent swarm
   orchestrator with 6-phase execution model, swarm context
   payload, recursive-fanout guard, and conflict-wave management
-- `foreman` (360 lines instructions, GH-987 — down from 585) —
+- `foreman` (~396 lines instructions; GH-987 cut it from 585) —
   unattended night-shift harness: Phase 0 pre-flight, the full Phase 2
   night loop (including the stall stand-down handshake), the crew
   contract headline list, and the red-flag / rationalization tables

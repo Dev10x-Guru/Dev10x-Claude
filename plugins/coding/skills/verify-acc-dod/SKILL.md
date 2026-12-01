@@ -169,7 +169,7 @@ prefs. For each check with a `modes:` field, if any active mode has
 **deprecated** in favour of `supervisor_review` — its `skip` clauses
 are still honored for back-compat when a playbook or legacy
 `active_modes` names it, but nothing writes it anymore. See
-[`references/active-modes.md`](../../references/active-modes.md).
+[`references/active-modes.md`](../../../../references/active-modes.md).
 
 ### Resolution order (summary)
 

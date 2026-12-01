@@ -96,7 +96,7 @@ Skip this precheck on `--force` or when `dev10x-coding:gh-pr-monitor` Phase
 ### Step 1.6: Readiness check (GH-1834)
 
 Run the five conditions in
-[`references/review-readiness.md`](../../references/review-readiness.md)
+[`references/review-readiness.md`](../../../../references/review-readiness.md)
 — draft, CI, threads, bots at head, agent-owned fixups (GH-2008). A
 draft fails like the rest; never mark it ready here. `--force` and
 `--unattended` never skip this step. When any condition fails or cannot be read, resolve the run mode per

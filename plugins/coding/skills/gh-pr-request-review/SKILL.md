@@ -238,7 +238,7 @@ NOT notify the requested reviewers — the request is lost.
      configured for {repo}, skipping" and stop
 4. **Readiness check (GH-1834).** Reviewers are now known; run the
    check in
-   [`references/review-readiness.md`](../../references/review-readiness.md)
+   [`references/review-readiness.md`](../../../../references/review-readiness.md)
    in this order. **`--unattended` never skips it** (GH-2008): the run
    mode only decides what a failure does, after every read is made.
    1. **Skip only on `--readiness-checked` with no flip.** When the
