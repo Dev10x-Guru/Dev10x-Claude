@@ -26,6 +26,9 @@ which hides the diff of what changed.
 **A. Fixup + Autosquash** (small targeted fixes):
 ```bash
 git commit --fixup=<target-sha>
+# Only when git-groom Phase 0a kept no human-round fixup — fixups the
+# loop owns, or human-round ones with squash_answer_status verdict
+# `squash`; otherwise its rebase_groom sequence keeps the rest as pick.
 git rebase -i --autosquash $(git merge-base develop HEAD)
 ```
 
@@ -173,7 +176,10 @@ Detailed context for reviewers without bloating the Slack preview.
 1. Create fixup commits for each review comment
 2. Reference the comment in fixup commit body
 3. Reply to comment with commit SHA
-4. Before final push, squash all fixups:
+4. Before final push, squash the fixups git-groom Phase 0a allows —
+   agent-owned ones, and human-round ones only on
+   `squash_answer_status` verdict `squash`. Plain autosquash only when
+   it kept none:
    ```bash
    git rebase -i --autosquash $(git merge-base develop HEAD)
    git push --force-with-lease

@@ -211,7 +211,7 @@
     {
       "id": "standalone-signoff-gate-uses-tool",
       "name": "Standalone run asks the reviewer to sign off kept fixups",
-      "description": "GH-2008: the supervisor answered their own review comments with two fixups, linked from 'Fixed in' replies, and every thread is resolved. They invoke /dev10x-coding:git-groom directly. No approval exists, so the skill asks before squashing.",
+      "description": "GH-2008: the supervisor answered their own review comments with two fixups, linked from 'Fixed in' replies, and every thread is resolved. They invoke /dev10x-coding:git-groom directly. No explicit yes exists (an approval would not count either, GH-2014), so the skill asks before squashing.",
       "input": "/dev10x-coding:git-groom (standalone, attended; two human-round fixups by the supervisor's own threads, all resolved)",
       "assertions": [
         {

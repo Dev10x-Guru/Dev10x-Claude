@@ -1220,16 +1220,27 @@ When this session answered at least one human comment with a fixup,
 its fixups are pushed and every thread from the round has a reply, run
 `dev10x-coding:git-groom` `references/fixup-source.md` § Asking the
 human to sign off. Skip on an existing sign-off (that file § Sign-off
-check). Otherwise, attended, **REQUIRED: Call `AskUserQuestion`** (do
-NOT use plain text) with the `Squash` header and the two options that
-section defines — exactly one `(Recommended)`, listed first, computed
-from whether the round's threads are resolved. Unattended, post the
-one PR comment that section defines.
+check). Otherwise, attended **and** the supervisor is the PR's only
+reviewer — every human comment this session answered is theirs, and
+no other human has a pending review request, a non-`PENDING` review
+or a review-thread comment on the PR (the same set
+`squash_answer_status` requires) —
+**REQUIRED: Call `AskUserQuestion`** (do NOT use plain text) with the
+`Squash` header and the two options that section defines — exactly
+one `(Recommended)`, listed first, computed from whether the round's
+threads are resolved. When any other reviewer is on the PR — a
+teammate in the round, or anyone else in that set — the supervisor
+cannot sign off for them: never offer **Squash now**, and post the one
+PR comment that section defines, attended or not.
+Unattended, post that comment too.
 Report the outcome to the parent — `squash approved`,
 `asked <reviewers>` or `kept for another round` — so its Groom step
-runs git-groom on a yes and stays pending otherwise. Nothing reads an
-unattended answer automatically (GH-2014): the step stays pending
-until a later session re-runs it and reads the reply.
+runs git-groom on a yes and stays pending otherwise. An unattended
+answer is read by `dev10x-coding:gh-pr-monitor` Phase 2.6 with
+`mcp__plugin_dev10x_cli__squash_answer_status` (GH-2014), which grooms
+only on `verdict: squash`; this skill reads it the same way —
+`squash_answer_status(pr_number=N, cwd=<absolute checkout path>)` — when
+it checks for an existing sign-off.
 Bot-only rounds skip this step: their fixups are agent-owned and the
 groom squashes them without asking.
 

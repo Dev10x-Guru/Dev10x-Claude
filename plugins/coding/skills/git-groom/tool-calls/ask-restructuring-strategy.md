@@ -7,7 +7,7 @@ AskUserQuestion(questions=[{
     options: [
         {label: "Fixup (Recommended)",
          description: "Small targeted fixes to specific commits",
-         preview: "git autosquash-develop\n(or rebase_groom keeping human-round fixups as pick)"},
+         preview: "Phase 0a kept no human-round fixup:\n  git autosquash-develop\nPhase 0a kept some:\n  rebase_groom, kept fixups stay as pick"},
         {label: "Full restructure",
          description: "Reset all commits, rebuild from scratch",
          preview: "git reset --soft <base>\ngit reset HEAD\ngit add -p"},

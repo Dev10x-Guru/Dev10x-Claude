@@ -31,8 +31,8 @@ fragments:
         creating the PR. Run with --unattended --loop: every round
         of fixes is re-reviewed by fresh reviewers until a round
         finds no defects, capped at 4 rounds (GH-1831). Auto-fix
-        findings. Auto-advance without supervisor gate. The clean
-        round signs off the loop's fixups and the loop squashes them
+        findings. Auto-advance without supervisor gate. The loop's
+        fixups are agent-owned and need no sign-off; the loop squashes them
         through dev10x-coding:git-groom before it ends (GH-2008), so
         the PR is created without them. If the
         review ends "BLOCKED: review-loop", queue that decision for
@@ -108,9 +108,9 @@ fragments:
         the skill reports "Groom kept <n> human-round fixups", run
         its sign-off ask (git-groom references/fixup-source.md §
         Asking the human to sign off) and leave this step pending.
-        Nothing reads the answer automatically (GH-2014): the step
-        stays pending until a later session re-runs it and reads
-        the reply.
+        A gh-pr-monitor run that reaches its Phase 2 exit reads the
+        answer (its Phase 2.6, squash_answer_status, GH-2014) and
+        grooms only on verdict squash.
       skills: [dev10x-coding:git-groom]
     - subject: Update PR description
       type: detailed
@@ -367,9 +367,10 @@ fragments:
         reviewer signs off. When it reports "Groom kept <n>
         human-round fixups", run its sign-off ask (git-groom
         references/fixup-source.md § Asking the human to sign off)
-        and leave this step pending. Nothing reads the answer
-        automatically (GH-2014): the step stays pending until a
-        later session re-runs it and reads the reply.
+        and leave this step pending. A gh-pr-monitor run that
+        reaches its Phase 2 exit reads the answer (its Phase 2.6,
+        squash_answer_status, GH-2014) and grooms only on verdict
+        squash.
       skills: [dev10x-coding:git-groom]
     - subject: Update PR description
       type: detailed

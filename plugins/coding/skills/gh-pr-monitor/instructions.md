@@ -66,6 +66,7 @@ User invokes /dev10x-coding:gh-pr-monitor
             │       │     (read-only enumerate unresolved threads + findings)
             │       └── supervisor invokes Skill(dev10x-coding:gh-pr-respond)
             │
+            ├── Phase 2.6: Squash sign-off answer (squash_answer_status)
             ├── Phase 2.5: QA scope (supervisor + Skill(qa-scope))
             ├── Phase 2.7: Re-review notification (supervisor)
             ├── Phase 3: Notification (supervisor + AskUserQuestion)
@@ -120,8 +121,9 @@ Read the state file at `/tmp/Dev10x/pr-monitor/state-{pr_number}.json`
 (if it exists). If `phases_completed` contains both `phase0` and
 `phase3`, the supervisor can skip directly to a lightweight CI-poll
 loop instead of re-running every phase — dispatch only
-`haiku-ci-poll` and emit a fresh ready/notify cycle if anything
-changed. The earlier "background poll vs full agent" choice no
+`haiku-ci-poll`, run Phase 2.6 (a squash sign-off answer may have
+arrived since, GH-2014) and emit a fresh ready/notify cycle if
+anything changed. The earlier "background poll vs full agent" choice no
 longer applies — there is only one execution model now (foreground
 supervisor + micro-agents), this is just a phase-skip optimisation.
 
@@ -277,6 +279,7 @@ file so its Step 3a review-request rules are read as a unit.
 | 0, 0.5 | [`phase-0-readiness.md`](references/phase-0-readiness.md) | none |
 | 1 | [`phase-1-ci.md`](references/phase-1-ci.md) | If `ci_check_status` returns `infra_unavailable` repeatedly: **REQUIRED: Call `AskUserQuestion`** (keep waiting / escalate) |
 | 2 | [`phase-2-comments.md`](references/phase-2-comments.md) | none of its own — `Skill(dev10x-coding:gh-pr-respond)` fires its own gates |
+| 2.6 | [`phase-2-comments.md`](references/phase-2-comments.md) | none — `squash_answer_status` decides; `verdict: squash` runs `Skill(dev10x-coding:git-groom)`, anything else keeps the fixups (GH-2014) |
 | 2.5 | [`phase-2-comments.md`](references/phase-2-comments.md) | **REQUIRED: Call `AskUserQuestion`** — always fires, through `Skill(dev10x-coding:qa-scope)` |
 | 2.7 | [`phase-2-comments.md`](references/phase-2-comments.md) | `resolve_gate(gate="external_notify")`; on `ask`, **REQUIRED: Call `AskUserQuestion`** (post re-review notification / skip) |
 | 3, 3.5, 3.6 | [`phase-3-notification.md`](references/phase-3-notification.md) | `resolve_gate(gate="external_notify")`; on `ask`, **REQUIRED: Call `AskUserQuestion`** (post notification / skip notification) |
@@ -377,6 +380,10 @@ directly.
     ├── Phase 2: Comment monitoring
     │       ├── Agent(haiku-thread-scan) — inline, returns surfaces JSON
     │       └── Skill(dev10x-coding:gh-pr-respond) batch mode if surfaces non-empty
+    │
+    ├── Phase 2.6: Squash sign-off answer
+    │       ├── squash_answer_status(pr_number, cwd)
+    │       └── Skill(dev10x-coding:git-groom) only on verdict squash
     │
     ├── Phase 2.5: QA scope
     │       └── Skill(dev10x-coding:qa-scope)
