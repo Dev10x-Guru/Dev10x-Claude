@@ -1116,6 +1116,20 @@ class TestExpansionBudget:
     def test_ordinary_commands_stay_under_the_caps(self, command: str) -> None:
         assert tagged_command_units(command=command)[0].command == command
 
+    @pytest.mark.parametrize(
+        "piece",
+        ["eval $(echo x) ", "eval `echo x` ", "cat <(echo x) ", "a$(b)c "],
+        ids=["dollar", "backtick", "process", "glued"],
+    )
+    def test_many_substitutions_segment_in_linear_time(self, piece: str) -> None:
+        """GH-2017: the holder's argv was rebuilt on every substitution."""
+        command = piece * (64 * 1024 // len(piece))
+        start = time.perf_counter()
+
+        command_segments(command=command)
+
+        assert time.perf_counter() - start < 1.0
+
     def test_is_not_a_value_error(self) -> None:
         """Callers skip a ValueError (untokenizable), which would fail open."""
         assert not issubclass(CommandTooComplexError, ValueError)
