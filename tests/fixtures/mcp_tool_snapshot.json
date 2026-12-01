@@ -4279,6 +4279,43 @@
       "title": "slack_thread_is_forwardArguments",
       "type": "object"
     },
+    "squash_answer_status": {
+      "properties": {
+        "cwd": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cwd"
+        },
+        "pr_number": {
+          "title": "Pr Number",
+          "type": "integer"
+        },
+        "repo": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Repo"
+        }
+      },
+      "required": [
+        "pr_number"
+      ],
+      "title": "squash_answer_statusArguments",
+      "type": "object"
+    },
     "start_split_rebase": {
       "properties": {
         "base_branch": {

@@ -313,6 +313,7 @@
     "mcp__plugin_dev10x_cli__run_tests",
     "mcp__plugin_dev10x_cli__setup_aliases",
     "mcp__plugin_dev10x_cli__slack_thread_is_forward",
+    "mcp__plugin_dev10x_cli__squash_answer_status",
     "mcp__plugin_dev10x_cli__start_split_rebase",
     "mcp__plugin_dev10x_cli__supervisor_review_status",
     "mcp__plugin_dev10x_cli__task_index_append",

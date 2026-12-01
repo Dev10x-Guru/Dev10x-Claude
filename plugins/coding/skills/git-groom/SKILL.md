@@ -24,6 +24,7 @@ allowed-tools:
   - mcp__plugin_dev10x_cli__issue_comment_edit
   # Phase 3 re-readies a PR its force-push drafted (GH-1731).
   - mcp__plugin_dev10x_cli__pr_get
+  - mcp__plugin_dev10x_cli__squash_answer_status
   - mcp__plugin_dev10x_cli__pr_ready
   # Phase 0 / Phase 4 PR detection and the Phase 3 push (GH-1703).
   - mcp__plugin_dev10x_cli__pr_detect

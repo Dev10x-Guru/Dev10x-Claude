@@ -98,6 +98,7 @@
     "run_tests",
     "setup_aliases",
     "slack_thread_is_forward",
+    "squash_answer_status",
     "start_split_rebase",
     "supervisor_review_status",
     "task_index_append",

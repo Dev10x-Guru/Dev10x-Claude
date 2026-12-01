@@ -115,6 +115,7 @@ from dev10x.coding.github.reviews import (
     resolve_review_thread,
     unresolved_threads,
 )
+from dev10x.coding.github.squash_answer import squash_answer_status
 from dev10x.core.github._gateway import (
     _GH_RETRY_POLICY,
     _bot_env,
@@ -148,6 +149,8 @@ __all__ = [
     "verify_pr_state",
     # review_readiness
     "review_readiness_audit",
+    # squash_answer
+    "squash_answer_status",
     # reviews
     "_BOT_LOGIN_RE",
     "_MINIMIZE_CLASSIFIERS",
