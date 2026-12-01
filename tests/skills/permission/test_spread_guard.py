@@ -135,6 +135,13 @@ class TestBlanketProblem:
     def test_home_variable_spelling_is_a_settings_write(self) -> None:
         assert blanket_problem(rule="Write($HOME/.claude/**)") is not None
 
+    def test_too_many_stacked_wrappers_is_a_problem(self) -> None:
+        """GH-2017: the wrapper walk refuses, so the rule is held, not crashed."""
+        problem = blanket_problem(rule="Bash(" + "env " * 65 + "ls:*)")
+
+        assert problem is not None
+        assert "stacks more wrappers" in problem
+
 
 @pytest.mark.usefixtures("default_hook_chain")
 class TestHookDenial:

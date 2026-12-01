@@ -14,7 +14,7 @@ import re
 from pathlib import Path
 
 from dev10x.core.domain.common.allow_rule import AllowRule
-from dev10x.core.domain.common.bash_tokens import strip_command_wrappers
+from dev10x.core.domain.common.bash_tokens import CommandTooComplexError, strip_command_wrappers
 from dev10x.core.domain.common.exec_capable import exec_flag, is_interpreter
 from dev10x.core.domain.common.mcp_tool_name import McpToolName, looks_shell_equivalent
 
@@ -221,7 +221,10 @@ def _bash_blanket_problem(*, prefix: str) -> str | None:
     words = prefix.split()
     if not words or "*" in prefix:
         return "The command prefix is a wildcard."
-    run = strip_command_wrappers(parts=words)
+    try:
+        run = strip_command_wrappers(parts=words)
+    except CommandTooComplexError:
+        return f"`{prefix}` stacks more wrappers than can be judged."
     while tuple(run[:2]) in UNGRANTABLE_PREFIXES:
         rest = run[2:]
         if _only_flags(words=rest):
