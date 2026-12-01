@@ -3,7 +3,7 @@
 How `dev10x-coding:review` turns a branch diff into one parallel subagent per
 reviewer spec, then folds the reports back into its findings JSON.
 Routing, dispatch and merge rules are shared with the CI review and
-live in [`references/review-routing.md`](../../../references/review-routing.md);
+live in [`references/review-routing.md`](../../../../../references/review-routing.md);
 this file covers only what is local: how files reach the subagent,
 the prompt template, and the mapping into the handoff format.
 

@@ -76,7 +76,7 @@ If user approves, execute two delegated steps in sequence:
 **Step 3a: Request review (GitHub + Slack)**
 
 Pass the monitor's own mode through, resolved as
-[`references/review-readiness.md`](../../../references/review-readiness.md)
+[`references/review-readiness.md`](../../../../../references/review-readiness.md)
 § "When the PR is not ready" orders it (GH-1921): this run is
 **unattended** when it was invoked with `--unattended`, or when
 `run_mode.mode` on the Step 2 `resolve_gate(gate="external_notify")`

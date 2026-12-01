@@ -557,7 +557,7 @@ harvest `bailout` and `conflict_signal` events for re-dispatch
 decisions, but never publishes. Full event schema,
 decision-gate rules (wait vs bail), and producer/consumer
 contracts live in
-[`references/orchestration/fanout-bus.md`](../../references/orchestration/fanout-bus.md).
+[`references/orchestration/fanout-bus.md`](../../../../references/orchestration/fanout-bus.md).
 
 **Friction-avoidance preamble (REQUIRED, GH-610):** Before building
 the prompt below, fetch the canonical preamble via
@@ -1491,10 +1491,10 @@ Re-dispatch a fresh agent only when the agent is no longer
 resumable (expired turn, session ended, or `BLOCKED`).
 
 See [`references/orchestration/subagent-status-protocol.md`](
-../../references/orchestration/subagent-status-protocol.md)
+../../../../references/orchestration/subagent-status-protocol.md)
 for the full prompt template and parse pattern, and
 [`references/orchestration/subagent-status-operations.md`](
-../../references/orchestration/subagent-status-operations.md)
+../../../../references/orchestration/subagent-status-operations.md)
 for the resume and non-resumable cases and migration notes.
 
 ## Recursive-Fanout Guard (GH-36)

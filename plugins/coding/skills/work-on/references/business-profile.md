@@ -54,7 +54,7 @@ projects:
 
 `match_repo` takes the same `org/repo` globs as the other
 `projects[]` entries (see
-[`config-resolution.md`](../../../references/config-resolution.md)). Every
+[`config-resolution.md`](../../../../../references/config-resolution.md)). Every
 other repository keeps the full coding plays.
 
 `dev10x-coding:work-on` reads `projects[].overrides[].steps` for the first

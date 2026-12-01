@@ -28,7 +28,7 @@ adopted in `DECISIONS.md` and continue to 0.4.
 Invoke `Skill(dev10x:afk)` to compose the chosen policy — it is
 read-before-write, so it is a no-op when the durable config already
 matches. For `guided + afk`, set `gate_preset: guided` and let the
-`afk` overlay ride on top — see `../../references/friction-levels.md`
+`afk` overlay ride on top — see `../../../../../references/friction-levels.md`
 and the `dev10x:afk` § Relationship to Presets and Overlays.
 
 ## `supervisor_review` outranks the preset on the merge gate (GH-1056)

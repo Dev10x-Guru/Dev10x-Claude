@@ -1202,7 +1202,7 @@ Use `├─` for every node except the last at a given depth, `└─`
 for the last node, and `│` to carry the parent's vertical run
 across a nested block. Flat two-level output (e.g., the Session
 mode summary below) keeps its bullet-indent form — see
-[`references/display-conventions.md`](../../references/display-conventions.md)
+[`references/display-conventions.md`](../../../../references/display-conventions.md)
 for the full hybrid convention.
 
 **Implicit approval bypass:** Skip `AskUserQuestion` ONLY when
@@ -1267,7 +1267,7 @@ before merge in a solo repo and before the team review request in a
 team repo (ADR-0022 D-3); `none` removes the supervisor's own park
 only — AI self-review and CI still run (ADR-0022 D-4). For each
 overlay, inline the documented behavior bullets from
-[`references/active-modes.md`](../../references/active-modes.md);
+[`references/active-modes.md`](../../../../references/active-modes.md);
 an undocumented name emits a single warning bullet ("overlay not
 documented — verify with `dev10x:playbook`") rather than failing.
 
