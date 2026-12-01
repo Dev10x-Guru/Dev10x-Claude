@@ -410,33 +410,63 @@ def substitution_bodies(command: str, *, include_backticks: bool) -> list[str]:
     An unbalanced opener is skipped rather than treated as extending to
     end-of-string — a truncated tail is not a command anyone ran.
     """
-    bodies: list[str] = []
+    return [
+        command[span.start + span.opener : span.end - 1]
+        for span in substitution_spans(command, include_backticks=include_backticks)
+    ]
+
+
+@dataclass(frozen=True)
+class SubstitutionSpan:
+    """Where an outermost substitution sits: ``command[start:end]`` is the
+    whole ``$(…)`` or `` `…` ``, and ``opener`` is its opener's length."""
+
+    start: int
+    end: int
+    opener: int
+
+
+def substitution_spans(command: str, *, include_backticks: bool) -> list[SubstitutionSpan]:
+    """The spans :func:`substitution_bodies` reads its bodies from.
+
+    Each ``(`` is matched to its ``)`` in one pass, so a run of unbalanced
+    ``$(`` openers stays linear instead of rescanning the tail from each
+    one (GH-2010). A ``(`` closes where a depth count started at it first
+    returns to zero, which is what a stack match finds.
+    """
+    closers = _matching_parens(command=command)
+    spans: list[SubstitutionSpan] = []
     index = 0
     while index < len(command):
         if command.startswith("$(", index):
-            depth = 1
-            cursor = index + 2
-            while cursor < len(command) and depth:
-                if command[cursor] == "(":
-                    depth += 1
-                elif command[cursor] == ")":
-                    depth -= 1
-                cursor += 1
-            if depth:
+            close = closers.get(index + 1)
+            if close is None:
                 index += 1
                 continue
-            bodies.append(command[index + 2 : cursor - 1])
-            index = cursor
+            spans.append(SubstitutionSpan(start=index, end=close + 1, opener=2))
+            index = close + 1
         elif include_backticks and command[index] == "`":
             close = command.find("`", index + 1)
             if close == -1:
                 index += 1
                 continue
-            bodies.append(command[index + 1 : close])
+            spans.append(SubstitutionSpan(start=index, end=close + 1, opener=1))
             index = close + 1
         else:
             index += 1
-    return bodies
+    return spans
+
+
+def _matching_parens(*, command: str) -> dict[int, int]:
+    """Each ``(``'s index mapped to its matching ``)``; an unclosed one is absent."""
+    matches: dict[int, int] = {}
+    open_parens: list[int] = []
+    for index, char in enumerate(command):
+        if char == "(":
+            open_parens.append(index)
+        elif char == ")" and open_parens:
+            matches[open_parens.pop()] = index
+    return matches
 
 
 @lru_cache(maxsize=_LEX_CACHE_SIZE)
