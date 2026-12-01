@@ -291,12 +291,20 @@ def strip_command_wrappers(*, parts: list[str]) -> list[str]:
     and so do ``setsid``, ``pkexec``, ``chroot``, ``nsenter`` and the
     string ``env -S`` splits (GH-1798).
     A redirect may precede the program too: ``>/dev/null python -c …``.
+
+    Raises :class:`CommandTooComplexError` past :data:`MAX_WRAPPER_STAGES`
+    stacked wrappers; the caller must treat the command as unjudgeable.
     """
     return _wrapper_walk(parts=parts)[0]
 
 
 def _wrapper_walk(*, parts: list[str]) -> tuple[list[str], list[list[str]]]:
-    """The program's argv, and the argv from each wrapper stripped on the way."""
+    """The program's argv, and the argv from each wrapper stripped on the way.
+
+    Each stage copies the rest of ``parts``, so a chain of ``k`` wrappers
+    costs ``O(k²)``. Past :data:`MAX_WRAPPER_STAGES` the walk raises
+    :class:`CommandTooComplexError` before copying another (GH-2017).
+    """
     stages: list[list[str]] = []
     idx = 0
     while idx < len(parts):
@@ -312,6 +320,8 @@ def _wrapper_walk(*, parts: list[str]) -> tuple[list[str], list[list[str]]]:
         wrapper = _COMMAND_WRAPPERS.get(token.rsplit("/", 1)[-1])
         if wrapper is None:
             break
+        if len(stages) == MAX_WRAPPER_STAGES:
+            raise CommandTooComplexError(f"over {MAX_WRAPPER_STAGES} stacked wrappers")
         if wrapper.split_options:
             parts = _splice_split_strings(parts=parts, idx=idx + 1, wrapper=wrapper)
         stages.append(parts[idx:])
@@ -468,19 +478,26 @@ class CommandTooComplexError(Exception):
 MAX_NESTED_UNITS = 1024
 MAX_NESTED_CHARS = 1024 * 1024
 MAX_WRAPPER_STAGES = 64
+# Per screen argv: what its `stuff`, `register` and `eval` arguments may
+# expand to. A screen stage is scanned once per stacked wrapper.
+MAX_SCREEN_CHARS = 128 * 1024
+# Redirect slots one command may copy onto the segments of its groups.
+MAX_GROUP_REDIRECT_SLOTS = 1024 * 1024
 
 
 @dataclass
 class _ExpansionBudget:
+    max_units: int = MAX_NESTED_UNITS
+    max_chars: int = MAX_NESTED_CHARS
     units: int = 0
     chars: int = 0
 
-    def charge(self, *, text: str) -> None:
+    def charge(self, *, size: int) -> None:
         self.units += 1
-        self.chars += len(text)
-        if self.units > MAX_NESTED_UNITS or self.chars > MAX_NESTED_CHARS:
+        self.chars += size
+        if self.units > self.max_units or self.chars > self.max_chars:
             raise CommandTooComplexError(
-                f"over {MAX_NESTED_UNITS} nested commands or {MAX_NESTED_CHARS} characters"
+                f"over {self.max_units} nested commands or {self.max_chars} characters"
             )
 
 
@@ -518,7 +535,7 @@ def tagged_command_units(*, command: str) -> tuple[NestedCommand, ...]:
         for body in bodies:
             if not body.command.strip():
                 continue
-            budget.charge(text=body.command)
+            budget.charge(size=len(body.command))
             known = remote_by_unit.get(body.command)
             if known is None or (known and not body.remote):
                 remote_by_unit[body.command] = body.remote
@@ -990,6 +1007,11 @@ class _Segmenter:
     # pattern: `a|if)`.
     pattern_list: bool = False
     last_operator: str = ""
+    group_redirect_budget: _ExpansionBudget = field(
+        default_factory=lambda: _ExpansionBudget(
+            max_units=MAX_GROUP_REDIRECT_SLOTS, max_chars=MAX_GROUP_REDIRECT_SLOTS
+        )
+    )
 
     def run(self, *, tokens: list[_Token]) -> tuple[CommandSegment, ...]:
         for token in tokens:
@@ -1019,7 +1041,10 @@ class _Segmenter:
     def _flush(self, *, next_opener: str) -> None:
         if self.redirects and self.closed_group is not None and not self.argv:
             _attribute_group_redirects(
-                segments=self.segments, group=self.closed_group, redirects=self.redirects
+                segments=self.segments,
+                group=self.closed_group,
+                redirects=self.redirects,
+                budget=self.group_redirect_budget,
             )
         self.closed_group = None
         self.pattern_list = False
@@ -1249,16 +1274,26 @@ def _close_group(
 
 
 def _attribute_group_redirects(
-    *, segments: list[CommandSegment], group: tuple[int, int], redirects: list[Redirect]
+    *,
+    segments: list[CommandSegment],
+    group: tuple[int, int],
+    redirects: list[Redirect],
+    budget: _ExpansionBudget,
 ) -> None:
     """Add a group's redirects to every segment the group encloses.
 
     Over-approximates on purpose: ``{ a | b; } > f`` redirects only
     ``b``'s stdout, but a guard that sees the redirect on ``a`` too can
     only block more, never less (GH-1816).
+
+    Nested redirected groups copy ever longer redirect tuples, cubic in
+    the depth, so the slots are charged to ``budget`` first (GH-2017).
     """
     start, end = group
     added = tuple(redirects)
+    budget.charge(
+        size=sum(len(segments[index].redirects) + len(added) for index in range(start, end))
+    )
     for index in range(start, end):
         segment = segments[index]
         segments[index] = replace(segment, redirects=segment.redirects + added)
@@ -1272,12 +1307,13 @@ def is_simple_command(*, command: str) -> bool:
     but runs two commands, and `foo > ~/.bashrc` writes a file the rule
     never named. One segment, no substitution, no runner body, only
     redirects that touch no file, and tokenizable, or it is not simple.
+    A command too complex to expand is not simple either (GH-2017).
     """
-    if len(command_units(command=command)) != 1:
-        return False
     try:
+        if len(command_units(command=command)) != 1:
+            return False
         segments = command_segments(command=command)
-    except UntokenizableCommandError:
+    except (UntokenizableCommandError, CommandTooComplexError):
         return False
     return len(segments) == 1 and all(r.touches_no_file for r in segments[0].redirects)
 
@@ -1545,7 +1581,7 @@ class ProgramProbe:
     def _found_in_decoded(self, *, command: str) -> bool:
         try:
             segments = command_segments(command=command)
-        except UntokenizableCommandError:
+        except (UntokenizableCommandError, CommandTooComplexError):
             return True
         return any(self.pattern.search(word) for segment in segments for word in segment.argv)
 
@@ -1581,21 +1617,23 @@ def _container_commands(*, parts: list[str]) -> list[str]:
     starts = [
         start for start, word in enumerate(words) if not word.startswith("-") and "=" not in word
     ]
-    _check_suffix_chars(words=words, starts=starts)
+    tails = _tail_chars(words=words)
+    if sum(tails[start] for start in starts) > MAX_NESTED_CHARS:
+        raise CommandTooComplexError(f"container command suffixes over {MAX_NESTED_CHARS} chars")
     return [shlex.join(words[start:]) for start in starts]
 
 
-def _check_suffix_chars(*, words: list[str], starts: list[int]) -> None:
-    """Refuse suffixes too long to build, before building them (GH-2017).
+def _tail_chars(*, words: list[str]) -> list[int]:
+    """How long ``" ".join(words[i:])`` is, roughly, for every ``i``.
 
-    Each suffix copies the words after it, so ``k`` starts cost ``O(k²)``
-    characters; summing the lengths first keeps the refusal linear.
+    Each suffix copies the words after it, so building one per word costs
+    ``O(k²)`` characters; summing these first keeps a refusal linear
+    (GH-2017). The extra entry at ``len(words)`` is the empty suffix.
     """
-    tail_chars = [0] * (len(words) + 1)
+    tails = [0] * (len(words) + 1)
     for index in range(len(words) - 1, -1, -1):
-        tail_chars[index] = tail_chars[index + 1] + len(words[index]) + 1
-    if sum(tail_chars[start] for start in starts) > MAX_NESTED_CHARS:
-        raise CommandTooComplexError(f"container command suffixes over {MAX_NESTED_CHARS} chars")
+        tails[index] = tails[index + 1] + len(words[index]) + 1
+    return tails
 
 
 def _su_command(*, parts: list[str]) -> str:
@@ -1878,20 +1916,35 @@ def _screen_pieces(*, parts: list[str]) -> list[list[str]]:
     """Keys ``screen -X stuff`` types, or ``register`` stores for ``paste``.
 
     Also read inside ``-X eval '…'``.
+
+    Every payload is joined from the rest of ``parts``, and every ``eval``
+    re-reads the rest, so repeating either costs ``O(k²)``. Each is charged
+    before it is built, against :data:`MAX_SCREEN_CHARS` (GH-2017).
     """
+    budget = _ExpansionBudget(max_chars=MAX_SCREEN_CHARS)
+    return _budgeted_screen_pieces(parts=parts, budget=budget)
+
+
+def _budgeted_screen_pieces(*, parts: list[str], budget: _ExpansionBudget) -> list[list[str]]:
+    tails = _tail_chars(words=parts)
     pieces: list[list[str]] = []
     for idx, token in enumerate(parts[1:], start=1):
         if token == _SCREEN_STUFF:
+            budget.charge(size=tails[idx + 1])
             pieces.append(_screen_keys(payload=" ".join(parts[idx + 1 :])))
         elif token == _SCREEN_REGISTER:
             start = _skip_options(
                 parts=parts, idx=idx + 1, value_options=_SCREEN_REGISTER_VALUE_OPTIONS
             )
+            budget.charge(size=tails[min(start + 1, len(parts))])
             pieces.append(_screen_keys(payload=" ".join(parts[start + 1 :])))
         elif token == _SCREEN_EVAL:
             for screen_command in parts[idx + 1 :]:
+                budget.charge(size=len(screen_command))
                 pieces.extend(
-                    _screen_pieces(parts=["screen", *split_tokens(command=screen_command)])
+                    _budgeted_screen_pieces(
+                        parts=["screen", *split_tokens(command=screen_command)], budget=budget
+                    )
                 )
     return pieces
 
@@ -1901,15 +1954,8 @@ def _screen_commands(*, parts: list[str]) -> list[NestedCommand]:
 
 
 def _runner_stages(*, parts: list[str]) -> list[list[str]]:
-    """Each wrapper's argv on the way to the program, then the program's.
-
-    Every stage is scanned to the end of ``parts``, so a chain of ``k``
-    wrappers costs ``O(k²)``; past :data:`MAX_WRAPPER_STAGES` the command
-    is refused instead (GH-2017).
-    """
+    """Each wrapper's argv on the way to the program, then the program's."""
     program, stages = _wrapper_walk(parts=parts)
-    if len(stages) > MAX_WRAPPER_STAGES:
-        raise CommandTooComplexError(f"over {MAX_WRAPPER_STAGES} stacked wrappers")
     return [*stages, program]
 
 
