@@ -18,6 +18,7 @@ from dev10x.core.domain.sensitivity import (
     FirstOf,
     Hit,
     LeadThenTail,
+    Search,
     SensitivityClassifier,
     SensitivityLabel,
     SensitivityMatch,
@@ -254,7 +255,62 @@ def _corpus() -> list[str]:
     commands += [
         "".join(rng.choice(fragments) for _ in range(rng.randint(2, 8))) for _ in range(5000)
     ]
-    return commands
+    return commands + _lead_chains()
+
+
+# Leads of every lead/tail pattern, and a tail each can reach (GH-2027
+# review round 2: adjacent leads overlap on the whitespace between them).
+_LEAD_FAMILIES = [
+    (["cat", "head", "tail", "less", "bat"], "foo/app.env"),
+    (["kubectl", "kubectl get"], "secret"),
+    (["ssm get-parameter", "ssm\tget-parameters"], "--with-decryption"),
+    (["~/.config", "~/.config/x"], "token"),
+    (["pg_dump", "mysqldump", "mongodump"], "customers"),
+    (["customers", "patients"], "dump"),
+    (["dig", "dig dig"], "x.rds.amazonaws.com"),
+    (["nc", "nc nc"], "-z"),
+    (["prod-", "prod.", "production-", "prod"], "db.internal"),
+]
+_SEPARATORS = [" ", "\t", "\n", "\r\n", "\x0b", "\x0c", "", "  \n "]
+
+
+def _lead_chains() -> list[str]:
+    chains = [
+        before + first + between + second + ending + target
+        for leads, target in _LEAD_FAMILIES
+        for first in [""] + leads
+        for second in leads
+        for before in ["", " ", "x"]
+        for between in _SEPARATORS
+        for ending in _SEPARATORS
+    ]
+    rng = random.Random(20272)
+    for _ in range(6000):
+        leads, target = rng.choice(_LEAD_FAMILIES)
+        pieces = [rng.choice(leads) + rng.choice(_SEPARATORS) for _ in range(rng.randint(2, 5))]
+        chains.append("".join(pieces) + rng.choice(["", target, "x" + target]))
+    return chains
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat head\nfoo/app.env",
+        "tail cat less\nx.env",
+        "bat\tcat\r\n.env",
+        "cat less\x0b\n.env",
+        "head x tail\n\n a.env",
+        "ssm get-parameter ssm get-parameter\n--with-decryption",
+        "nc x nc\n-z",
+        "prod-x prod-db.internal",
+    ],
+)
+def test_adjacent_leads_flag_what_develop_flagged(command: str) -> None:
+    develop = SensitivityClassifier(patterns=_DEVELOP_PATTERNS)
+
+    assert _keys(SensitivityClassifier().classify(command=command)) == _keys(
+        develop.classify(command=command)
+    )
 
 
 def _keys(matches: list[SensitivityMatch]) -> list[tuple[str, str, str]]:
@@ -273,6 +329,8 @@ def test_the_rewrite_flags_exactly_what_develop_flagged() -> None:
         )
         for command in _corpus()
     ]
+    flagged = sum(1 for verdict in verdicts if verdict[2])
+    print(f"differential corpus={len(verdicts)} develop-flagged={flagged}")
 
     assert [verdict for verdict in verdicts if verdict[1] != verdict[2]] == []
 
@@ -315,6 +373,9 @@ _ADVERSARIAL = {
     "slash-run": _word(piece="/"),
     "secrets-path": "cat /" + _word(piece="secrets"),
     "whitespace-after-cat": "cat" + _word(piece=" \n"),
+    "env-read-leads-per-line": _word(piece="cat head\n"),
+    "env-read-leads-crossing-lines": _word(piece="cat \n"),
+    "ssm-leads-crossing-lines": _word(piece="ssm\nget-parameter "),
 }
 
 
@@ -400,28 +461,46 @@ def test_a_long_word_still_carries_a_production_rw_name(
     assert find_hit(_DEFAULT_PRODUCTION_RW, command=command) == expected
 
 
+def _flattened(*, search: Search) -> list[LeadThenTail]:
+    nested = search.searches if isinstance(search, FirstOf) else (search,)
+    return [item for item in nested if isinstance(item, LeadThenTail)]
+
+
 class TestLeadThenTail:
     @pytest.fixture()
     def search(self) -> LeadThenTail:
-        return LeadThenTail(
-            lead=re.compile(r"a"),
-            tail=re.compile(r"b+c"),
-            reach=re.compile(r"b+"),
-        )
+        return LeadThenTail(lead=r"a\s*", run=r"[b]*", rest=r"c")
 
     @pytest.mark.parametrize(
         ("command", "expected"),
         [
             ("xabbc", Hit(start=1, text="abbc")),
-            ("ac", None),
+            ("ax", None),
             ("abx abc", Hit(start=4, text="abc")),
+            ("aaabbc", Hit(start=2, text="abbc")),
+            ("a\na \nbc", Hit(start=2, text="a \nbc")),
             ("", None),
         ],
     )
-    def test_a_reach_that_cannot_match_ends_at_the_lead(
+    def test_it_reports_what_the_joined_regex_reports(
         self, search: LeadThenTail, command: str, expected: Hit | None
     ) -> None:
         assert search.find(command=command) == expected
+
+    @pytest.mark.parametrize("run", [r"[^\n]+", r".*", r"x*", r"[a-z]*?", ""])
+    def test_a_run_that_is_not_a_starred_class_is_refused(self, run: str) -> None:
+        with pytest.raises(ValueError, match="starred character class"):
+            LeadThenTail(lead=r"a", run=run, rest=r"c")
+
+    def test_every_default_lead_then_tail_is_built_on_a_run(self) -> None:
+        searches = [
+            search
+            for pattern in SensitivityClassifier().patterns
+            for search in _flattened(search=pattern.regex)
+        ]
+
+        assert {search.run for search in searches} == {r"[^\n]*", r"[a-z0-9.-]*"}
+        assert len(searches) == 9
 
 
 class TestFirstOf:
