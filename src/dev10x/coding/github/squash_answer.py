@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 from dataclasses import dataclass
 from typing import Any
 
@@ -66,6 +67,9 @@ _SIGNING_PERMISSIONS = frozenset({"admin", "write"})
 # ask addressing more than this is refused rather than read in part.
 MAX_PERMISSION_READS = 20
 _LOGIN_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,38})")
+_REPO_PART_RE = re.compile(r"[A-Za-z0-9._-]{1,100}")
+_AUTHOR_KINDS = frozenset({"User", "Bot"})
+_REQUESTED_KINDS = frozenset({"User", "Team", "Bot"})
 
 _MARKER_PREFIX = "<!-- squash-ask"
 _MARKER_RE = re.compile(r"<!-- squash-ask ask=([1-9][0-9]{0,5}) tree=([0-9a-f]{40}) -->")
@@ -264,6 +268,10 @@ def _anonymous(author: Any) -> bool:
     return not isinstance(author, dict) or not author.get("login")
 
 
+def _unknown_kind(*, actor: Any, known: frozenset[str]) -> bool:
+    return isinstance(actor, dict) and actor.get("__typename") not in known
+
+
 def _integrity_problems(*, pr: dict[str, Any]) -> list[str]:
     """Review-role entries that cannot be attributed or ordered.
 
@@ -280,6 +288,17 @@ def _integrity_problems(*, pr: dict[str, Any]) -> list[str]:
         problems.append("a review has no author (deleted account?)")
     if any(_anonymous(comment.get("author")) for comment in thread_comments):
         problems.append("a review thread comment has no author (deleted account?)")
+    # A Mannequin or enterprise account is neither a counted reviewer nor a
+    # bot, so its objection would silently drop out of the reviewer set.
+    authors = [review.get("author") for review in reviews]
+    authors.extend(comment.get("author") for comment in thread_comments)
+    if any(_unknown_kind(actor=author, known=_AUTHOR_KINDS) for author in authors):
+        problems.append("a review or thread comment author is neither a user nor a bot")
+    if any(
+        _unknown_kind(actor=reviewer, known=_REQUESTED_KINDS)
+        for reviewer in _requested_users(pr=pr)
+    ):
+        problems.append("a review request names neither a user, a team nor a bot")
     if any(not review.get("submittedAt") for review in reviews):
         problems.append("a submitted review has no submission time")
     if any(not comment.get("createdAt") for comment in thread_comments):
@@ -592,8 +611,11 @@ def parse_permission(*, raw: str, login: str) -> Result[RepoPermission]:
         return err("permission read is not JSON")
     if not isinstance(payload, dict):
         return err("permission read is not an object")
-    if _login(payload.get("user")) != login:
+    user = payload.get("user")
+    if _login(user) != login:
         return err("permission read names another user")
+    if not isinstance(user, dict) or user.get("type") != "User":
+        return err("permission read is not for a user account")
     role_name = payload.get("role_name")
     permission = payload.get("permission")
     if not isinstance(role_name, str) or not isinstance(permission, str):
@@ -601,15 +623,24 @@ def parse_permission(*, raw: str, login: str) -> Result[RepoPermission]:
     return ok(RepoPermission(role_name=role_name.lower(), permission=permission.lower()))
 
 
+def _safe_repo_part(*, part: str) -> bool:
+    return bool(_REPO_PART_RE.fullmatch(part)) and part not in {".", ".."}
+
+
 async def read_permission(*, ref: RepositoryRef, login: str) -> Result[RepoPermission]:
     """One reviewer's real repository permission (GH-2028)."""
     if not _LOGIN_RE.fullmatch(login):
         return err("login is not a GitHub login")
-    result = await _gateway._gh_api_raw(
-        f"repos/{ref.owner}/{ref.name}/collaborators/{login}/permission",
-        repo=str(ref),
-        timeout=30,
-    )
+    if not all(_safe_repo_part(part=part) for part in (ref.owner, ref.name)):
+        return err("repository owner or name is not path-safe")
+    try:
+        result = await _gateway._gh_api_raw(
+            f"repos/{ref.owner}/{ref.name}/collaborators/{login}/permission",
+            repo=str(ref),
+            timeout=30,
+        )
+    except (OSError, ValueError, TimeoutError, subprocess.SubprocessError) as exc:
+        return err(f"permission read could not run: {type(exc).__name__}")
     if result.returncode != 0:
         return err(f"permission read failed: {result.stderr.strip()[:200] or 'no output'}")
     return parse_permission(raw=result.stdout, login=login)
@@ -668,6 +699,40 @@ async def confirm_permissions(*, report: dict[str, Any], ref: RepositoryRef) -> 
     return apply_permissions(report=report, permissions=permissions)
 
 
+def _fingerprint(*, report: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        report["verdict"],
+        report["head_sha"],
+        report["head_tree"],
+        report["ask"],
+        tuple(
+            (row["login"], row["state"], row["standing"], row["answer_url"])
+            for row in report["reviewers"]
+        ),
+    )
+
+
+def recheck(*, first: dict[str, Any], second: dict[str, Any] | None) -> dict[str, Any]:
+    """Keep a ``squash`` only if the PR read after the permission reads agrees.
+
+    The permission reads take time after the first snapshot; a withdrawal
+    or a new objection posted meanwhile must not be missed (GH-2028).
+    """
+    if second is not None and _fingerprint(report=first) == _fingerprint(report=second):
+        return first
+    reason = (
+        "cannot re-read the PR after the permission reads"
+        if second is None
+        else "the PR changed while permissions were read"
+    )
+    return {
+        **first,
+        "verdict": VERDICT_AMBIGUOUS,
+        "signed_off": False,
+        "reasons": [*first["reasons"], reason],
+    }
+
+
 async def squash_answer_status(
     *,
     pr_number: int,
@@ -687,6 +752,14 @@ async def squash_answer_status(
         report=summarize(pr=node.value, local_head=local_head, local_tree=local_tree),
         ref=ref,
     )
+    if report["verdict"] == VERDICT_SQUASH:
+        again = await fetch_pull_request(ref=ref, pr_number=pr_number)
+        report = recheck(
+            first=report,
+            second=summarize(pr=again.value, local_head=local_head, local_tree=local_tree)
+            if isinstance(again, SuccessResult)
+            else None,
+        )
     return ok(
         {
             "pr_number": pr_number,

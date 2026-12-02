@@ -177,7 +177,11 @@ def _permission_payload(
     permission: Any = "write",
     login: str = "alice",
 ) -> dict[str, Any]:
-    return {"permission": permission, "role_name": role_name, "user": {"login": login}}
+    return {
+        "permission": permission,
+        "role_name": role_name,
+        "user": {"login": login, "type": "User"},
+    }
 
 
 def _permission_response(
@@ -191,6 +195,10 @@ def _permission_response(
             _permission_payload(role_name=role_name, permission=permission, login=login)
         )
     )
+
+
+def _pr_response(*, pr: dict[str, Any]) -> subprocess.CompletedProcess[str]:
+    return completed(stdout=json.dumps({"data": {"repository": {"pullRequest": pr}}}))
 
 
 class TestClassifyAnswer:
@@ -715,8 +723,9 @@ class TestSquashAnswerStatusTool:
     async def test_reports_the_verdict(self, mock_graphql: AsyncMock, mock_git: AsyncMock) -> None:
         pr = _pr(comments=[_ask(), _yes()])
         mock_graphql.side_effect = [
-            completed(stdout=json.dumps({"data": {"repository": {"pullRequest": pr}}})),
+            _pr_response(pr=pr),
             _permission_response(role_name="write", permission="write"),
+            _pr_response(pr=pr),
         ]
 
         result = await cli_server.squash_answer_status(pr_number=7, cwd="/work/checkout")
@@ -728,9 +737,42 @@ class TestSquashAnswerStatusTool:
         )
         assert (result["local_head"], result["local_tree"]) == (HEAD, TREE)
         assert mock_git.call_args.kwargs["cwd"] == "/work/checkout"
-        assert mock_graphql.call_args.args[0] == (
+        assert mock_graphql.call_args_list[1].args[0] == (
             "repos/owner/repo/collaborators/alice/permission"
         )
+
+    @pytest.mark.parametrize(
+        "second",
+        [
+            _pr_response(pr=_pr(comments=[_ask(), _yes(), _comment(login="alice", body="wait")])),
+            _pr_response(pr=_pr(comments=[_ask(), _yes()], head="d" * 40)),
+            _pr_response(
+                pr=_pr(
+                    comments=[_ask(), _yes()],
+                    reviews=[_review(login="alice"), _review(login="alice", submitted_at=LATER)],
+                )
+            ),
+            completed(returncode=1, stderr="HTTP 502"),
+        ],
+        ids=["answer-replaced", "head-moved", "later-review", "re-read-fails"],
+    )
+    @pytest.mark.asyncio
+    async def test_change_during_permission_reads_never_squashes(
+        self,
+        mock_graphql: AsyncMock,
+        mock_git: AsyncMock,
+        second: subprocess.CompletedProcess[str],
+    ) -> None:
+        mock_graphql.side_effect = [
+            _pr_response(pr=_pr(comments=[_ask(), _yes()])),
+            _permission_response(),
+            second,
+        ]
+
+        result = await squash_answer.squash_answer_status(pr_number=7)
+
+        assert isinstance(result, SuccessResult)
+        assert (result.value["verdict"], result.value["signed_off"]) == ("ambiguous", False)
 
     @pytest.mark.asyncio
     async def test_read_only_reviewer_never_squashes(
@@ -883,7 +925,12 @@ class TestParsePermission:
             json.dumps({"permission": "write", "role_name": "write"}),
             json.dumps(_permission_payload(role_name=None)),
             json.dumps(_permission_payload(permission=["write"])),
-            json.dumps({"permission": "write", "user": {"login": "alice"}}),
+            json.dumps({"permission": "write", "user": {"login": "alice", "type": "User"}}),
+            json.dumps({**_permission_payload(), "user": {"login": "alice", "type": "Bot"}}),
+            json.dumps(
+                {**_permission_payload(), "user": {"login": "alice", "type": "Organization"}}
+            ),
+            json.dumps({**_permission_payload(), "user": {"login": "alice"}}),
         ],
         ids=[
             "not-json",
@@ -894,6 +941,9 @@ class TestParsePermission:
             "null-role",
             "permission-not-a-string",
             "no-role-name",
+            "bot-account",
+            "organization-account",
+            "no-account-type",
         ],
     )
     def test_any_shape_doubt_is_an_error(self, raw: str) -> None:
@@ -948,6 +998,47 @@ class TestReadPermission:
 
         assert (isinstance(result, ErrorResult), mock_graphql.call_count) == (True, 0)
 
+    @pytest.mark.parametrize(
+        "ref",
+        [
+            RepositoryRef(owner="..", name="repo"),
+            RepositoryRef(owner="owner", name="."),
+            RepositoryRef(owner="owner", name="repo/../../user"),
+            RepositoryRef(owner="own er", name="repo"),
+            RepositoryRef(owner="", name="repo"),
+        ],
+        ids=["dot-dot-owner", "dot-name", "traversal", "space", "empty"],
+    )
+    @pytest.mark.asyncio
+    async def test_unsafe_repository_is_refused_before_any_call(
+        self,
+        mock_graphql: AsyncMock,
+        ref: RepositoryRef,
+    ) -> None:
+        result = await squash_answer.read_permission(ref=ref, login="alice")
+
+        assert (isinstance(result, ErrorResult), mock_graphql.call_count) == (True, 0)
+
+    @pytest.mark.parametrize(
+        "exc",
+        [
+            FileNotFoundError("gh"),
+            PermissionError("gh"),
+            ValueError("relative cwd"),
+            TimeoutError(),
+            subprocess.SubprocessError(),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_spawn_failure_is_an_error(
+        self,
+        mock_graphql: AsyncMock,
+        exc: Exception,
+    ) -> None:
+        mock_graphql.side_effect = exc
+
+        assert isinstance(await squash_answer.read_permission(ref=REF, login="alice"), ErrorResult)
+
 
 class TestConfirmPermissions:
     @pytest.mark.parametrize(
@@ -987,16 +1078,17 @@ class TestConfirmPermissions:
             completed(returncode=1, stderr="HTTP 502"),
             completed(stdout="[]"),
             _permission_response(login="mallory"),
+            FileNotFoundError("gh"),
         ],
-        ids=["not-found", "server-error", "malformed", "another-user"],
+        ids=["not-found", "server-error", "malformed", "another-user", "spawn-failure"],
     )
     @pytest.mark.asyncio
     async def test_unreadable_permission_never_squashes(
         self,
         mock_graphql: AsyncMock,
-        response: subprocess.CompletedProcess[str],
+        response: subprocess.CompletedProcess[str] | Exception,
     ) -> None:
-        mock_graphql.return_value = response
+        mock_graphql.side_effect = [response]
 
         report = await squash_answer.confirm_permissions(report=_squash_report(), ref=REF)
 
@@ -1093,6 +1185,40 @@ class TestUnattributableOrUndated:
             {"reviews": [_review(login="alice", submitted_at="")]},
             {"reviews": [_review(login="alice"), {**_review(login="bob"), "submittedAt": None}]},
             {"threads": [_thread(comments=[("alice", "")])]},
+            {
+                "reviews": [
+                    _review(login="alice"),
+                    _review(login="carol", typename="Mannequin", state="CHANGES_REQUESTED"),
+                ]
+            },
+            {
+                "reviews": [
+                    _review(login="alice"),
+                    _review(login="dave", typename="EnterpriseUserAccount"),
+                ]
+            },
+            {
+                "reviews": [
+                    _review(login="alice"),
+                    {**_review(login="x"), "author": {"login": "x"}},
+                ]
+            },
+            {
+                "threads": [
+                    {
+                        "comments": {
+                            "pageInfo": {"hasNextPage": False},
+                            "nodes": [
+                                {
+                                    "author": _author(login="carol", typename="Mannequin"),
+                                    "createdAt": BEFORE,
+                                }
+                            ],
+                        }
+                    }
+                ]
+            },
+            {"requested": [{"__typename": "Mannequin"}]},
         ],
         ids=[
             "review-by-deleted-account",
@@ -1103,6 +1229,11 @@ class TestUnattributableOrUndated:
             "review-empty-submitted-at",
             "review-null-submitted-at",
             "thread-comment-without-time",
+            "mannequin-review",
+            "enterprise-account-review",
+            "review-author-without-type",
+            "mannequin-thread-comment",
+            "mannequin-request",
         ],
     )
     def test_is_ambiguous(self, pr_kwargs: dict[str, Any]) -> None:

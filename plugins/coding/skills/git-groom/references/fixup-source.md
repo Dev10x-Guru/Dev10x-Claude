@@ -217,7 +217,14 @@ Both fields must agree: `role_name` must be `admin`, `maintain` or
 `write` — it names the exact role, so it tells `maintain` from
 `triage` — and the legacy `permission` must be `admin` or `write`.
 A custom role is refused, since its grants cannot be read from its
-name.
+name, and so is a payload whose `user` is not a `User` account or
+names another login.
+After the permission reads the tool reads the PR again; any change to
+the verdict, the head, the ask or a reviewer's answer in between is
+`ambiguous`, as is a re-read that fails.
+An Enterprise Managed User login (`name_shortcode`, with `_`) is never
+parsed as a mention, so such a reviewer cannot sign off on the
+PR-comment path — a fail-closed limit, not an oversight.
 A lower role makes the reviewer `no_permission`; a failed, `404`,
 malformed or mismatched read makes them `permission_unread`; an ask
 addressing more than 20 reviewers is not read at all.
@@ -245,8 +252,9 @@ A read past 100 comments, reviews, threads, review requests or
 comments on one thread — or a window not read at all — is
 `truncated`, never a yes.
 A review, review request or review-thread comment with no author (a
-deleted account), and a submitted review or any comment with no
-timestamp, is `ambiguous`: the first could hide an objection, the
+deleted account) or an author that is neither a user nor a bot (a
+mannequin, an enterprise account; a team only as a request), and a
+submitted review or any comment with no timestamp, is `ambiguous`: the first could hide an objection, the
 second cannot be ordered against a yes (GH-2028).
 
 ### Who reads the answer
