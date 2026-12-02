@@ -30,3 +30,21 @@ if [ -n "$REPO_ROOT" ]; then
 else
     git "${GIT_ARGS[@]}"
 fi
+
+# GH-2032: a fresh worktree's tracked files belong to its commit. A
+# post-checkout hook installed from a pre-GH-1299 template copies the main
+# checkout's .claude/ over them, rolling tracked rules back whenever that
+# checkout lags the new branch. Undo it and name the hook to refresh.
+CHANGED=$(git -C "$WORKTREE_PATH" diff HEAD --name-only)
+if [ -n "$CHANGED" ]; then
+    HOOK=$(git -C "$WORKTREE_PATH" rev-parse --path-format=absolute \
+        --git-path hooks/post-checkout)
+    git -C "$WORKTREE_PATH" checkout HEAD -- :/
+    echo "restored_tracked_files=$(printf '%s' "$CHANGED" | paste -sd, -)"
+    echo "stale_post_checkout_hook=$HOOK"
+    {
+        echo "warning: restored tracked files a post-checkout hook changed (GH-2032):"
+        printf '%s\n' "$CHANGED" | sed 's/^/  /'
+        echo "Refresh $HOOK from the git-worktree skill's templates/ (GH-1299)."
+    } >&2
+fi
