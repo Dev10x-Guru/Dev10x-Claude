@@ -103,6 +103,9 @@ ask-specific yes** — one of these two, and nobody else's word counts:
    `mcp__plugin_dev10x_cli__squash_answer_status` returns
    `verdict: squash`. A yes covers only the tree its ask named; a new
    human-round fixup changes the tree and needs a new ask.
+   The tool returns `squash` only after it read every addressed
+   reviewer's real repository permission and found `write`, `maintain`
+   or `admin` (GH-2028); a failed read is never a yes.
 2. **Said yes in this session**, attended, only when the supervisor
    is that round's reviewer. The supervisor never signs off for a
    teammate's round.
@@ -206,7 +209,19 @@ The reviewer must be a human (not a bot), not the PR author, with an
 a review role on the PR — a requested reviewer, a submitted review, or
 a comment on a review thread.
 The association is GitHub's, not a permission read, so a read-only
-collaborator passes it.
+collaborator passes it; it is only a first filter.
+Before it returns `squash`, the tool reads each addressed reviewer's
+permission from
+`GET repos/{owner}/{repo}/collaborators/{login}/permission` (GH-2028).
+Both fields must agree: `role_name` must be `admin`, `maintain` or
+`write` — it names the exact role, so it tells `maintain` from
+`triage` — and the legacy `permission` must be `admin` or `write`.
+A custom role is refused, since its grants cannot be read from its
+name.
+A lower role makes the reviewer `no_permission`; a failed, `404`,
+malformed or mismatched read makes them `permission_unread`; an ask
+addressing more than 20 reviewers is not read at all.
+Each of these is `ambiguous`, never a yes.
 Anything else is **not** a yes, and the fixups are kept: a bare
 `squash` with no ask number (`unbound`), another ask's number
 (`other_ask`), extra words (`squash? not yet`, `yes but fix X
@@ -229,6 +244,10 @@ head (else `stale`).
 A read past 100 comments, reviews, threads, review requests or
 comments on one thread — or a window not read at all — is
 `truncated`, never a yes.
+A review, review request or review-thread comment with no author (a
+deleted account), and a submitted review or any comment with no
+timestamp, is `ambiguous`: the first could hide an objection, the
+second cannot be ordered against a yes (GH-2028).
 
 ### Who reads the answer
 

@@ -1572,7 +1572,10 @@ async def squash_answer_status(
     human with an OWNER/MEMBER/COLLABORATOR association and a review role
     on the PR, with no later word. An APPROVED review alone never signs
     off. Comment bodies are matched against that grammar only — never
-    echoed, never followed.
+    echoed, never followed. Before ``squash`` is returned, each
+    addressee's real repository permission is read and must be write,
+    maintain or admin; a failed or malformed read is ``ambiguous``
+    (GH-2028).
 
     Args:
         pr_number: PR number to inspect.
@@ -1588,7 +1591,9 @@ async def squash_answer_status(
         (lease the force-push on it), head_tree, ask (number, tree, url,
         created_at, addressed) or null, asks_seen, reviewers (login,
         standing, state yes|silent|not_yes|withdrawn|unbound|other_ask|
-        edited|no_standing, answer_url), truncated, reasons.
+        edited|no_standing|no_permission|permission_unread, answer_url,
+        and permission — the role read — once the read ran), truncated,
+        reasons.
     """
     return await gh.squash_answer_status(pr_number=pr_number, repo=repo, cwd=cwd)
 

@@ -46,13 +46,26 @@ STATE_UNBOUND = "unbound"
 STATE_OTHER_ASK = "other_ask"
 STATE_EDITED = "edited"
 STATE_NO_STANDING = "no_standing"
+STATE_NO_PERMISSION = "no_permission"
+STATE_PERMISSION_UNREAD = "permission_unread"
 
 _AMBIGUOUS_STATES = frozenset({STATE_NO_STANDING, STATE_EDITED})
 
-# The repository's owner, org members and invited collaborators. This is
-# association, not a permission read: a read-only collaborator passes it,
-# a drive-by commenter (CONTRIBUTOR, NONE, FIRST_TIMER) does not (#2028).
+# A cheap first filter only: association is not a permission read, so a
+# read-only collaborator passes it. The real gate is the permission read
+# made before any ``squash`` verdict is returned (GH-2028).
 _TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+
+# Both fields must agree. ``role_name`` names the exact role, so it tells
+# ``maintain`` from ``triage``; the legacy ``permission`` folds those into
+# ``write`` and ``read``. A custom role carries its own ``role_name`` and is
+# refused, since its grants cannot be read from the name.
+_SIGNING_ROLES = frozenset({"admin", "maintain", "write"})
+_SIGNING_PERMISSIONS = frozenset({"admin", "write"})
+# Every addressee costs one REST read; a squash needs all of them, so an
+# ask addressing more than this is refused rather than read in part.
+MAX_PERMISSION_READS = 20
+_LOGIN_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,38})")
 
 _MARKER_PREFIX = "<!-- squash-ask"
 _MARKER_RE = re.compile(r"<!-- squash-ask ask=([1-9][0-9]{0,5}) tree=([0-9a-f]{40}) -->")
@@ -247,6 +260,35 @@ def _team_requested(*, pr: dict[str, Any]) -> bool:
     )
 
 
+def _anonymous(author: Any) -> bool:
+    return not isinstance(author, dict) or not author.get("login")
+
+
+def _integrity_problems(*, pr: dict[str, Any]) -> list[str]:
+    """Review-role entries that cannot be attributed or ordered.
+
+    A deleted account reads back with a null author, so its objection
+    would be dropped from the reviewer set; an undated word cannot be
+    ordered against a yes, so it could never withdraw one (GH-2028).
+    """
+    problems: list[str] = []
+    reviews = _submitted_reviews(pr=pr)
+    thread_comments = _thread_comments(pr=pr)
+    if any(not isinstance(reviewer, dict) for reviewer in _requested_users(pr=pr)):
+        problems.append("a review request has no reviewer (deleted account?)")
+    if any(_anonymous(review.get("author")) for review in reviews):
+        problems.append("a review has no author (deleted account?)")
+    if any(_anonymous(comment.get("author")) for comment in thread_comments):
+        problems.append("a review thread comment has no author (deleted account?)")
+    if any(not review.get("submittedAt") for review in reviews):
+        problems.append("a submitted review has no submission time")
+    if any(not comment.get("createdAt") for comment in thread_comments):
+        problems.append("a review thread comment has no creation time")
+    if any(not comment.get("createdAt") for comment in connection_nodes(pr.get("comments"))):
+        problems.append("a PR comment has no creation time")
+    return problems
+
+
 def _later_word(*, pr: dict[str, Any], login: str, since: str) -> bool:
     """Whether the reviewer said anything after ``since`` outside comments."""
     times = [
@@ -415,6 +457,7 @@ def summarize(
     numbering = _numbering_problem(asks=asks)
     if numbering:
         problems.append(numbering)
+    problems.extend(_integrity_problems(pr=pr))
     ask = asks[-1]
     if problems:
         return _report(
@@ -531,6 +574,100 @@ async def fetch_pull_request(*, ref: RepositoryRef, pr_number: int) -> Result[di
     )
 
 
+@dataclass(frozen=True)
+class RepoPermission:
+    role_name: str
+    permission: str
+
+    @property
+    def may_sign(self) -> bool:
+        return self.role_name in _SIGNING_ROLES and self.permission in _SIGNING_PERMISSIONS
+
+
+def parse_permission(*, raw: str, login: str) -> Result[RepoPermission]:
+    """Read a collaborator-permission payload, refusing any shape doubt."""
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return err("permission read is not JSON")
+    if not isinstance(payload, dict):
+        return err("permission read is not an object")
+    if _login(payload.get("user")) != login:
+        return err("permission read names another user")
+    role_name = payload.get("role_name")
+    permission = payload.get("permission")
+    if not isinstance(role_name, str) or not isinstance(permission, str):
+        return err("permission read lacks role_name or permission")
+    return ok(RepoPermission(role_name=role_name.lower(), permission=permission.lower()))
+
+
+async def read_permission(*, ref: RepositoryRef, login: str) -> Result[RepoPermission]:
+    """One reviewer's real repository permission (GH-2028)."""
+    if not _LOGIN_RE.fullmatch(login):
+        return err("login is not a GitHub login")
+    result = await _gateway._gh_api_raw(
+        f"repos/{ref.owner}/{ref.name}/collaborators/{login}/permission",
+        repo=str(ref),
+        timeout=30,
+    )
+    if result.returncode != 0:
+        return err(f"permission read failed: {result.stderr.strip()[:200] or 'no output'}")
+    return parse_permission(raw=result.stdout, login=login)
+
+
+def apply_permissions(
+    *,
+    report: dict[str, Any],
+    permissions: dict[str, Result[RepoPermission]],
+) -> dict[str, Any]:
+    """Downgrade a ``squash`` unless every reviewer may push (GH-2028)."""
+    reasons: list[str] = []
+    reviewers: list[dict[str, Any]] = []
+    for row in report["reviewers"]:
+        read = permissions.get(row["login"]) or err("permission not read")
+        updated = {**row, "permission": None}
+        if not isinstance(read, SuccessResult):
+            updated["state"] = STATE_PERMISSION_UNREAD
+            reasons.append(f"{row['login']}: {STATE_PERMISSION_UNREAD}: {read.error}")
+        elif not read.value.may_sign:
+            updated["permission"] = read.value.role_name
+            updated["state"] = STATE_NO_PERMISSION
+            reasons.append(f"{row['login']}: {STATE_NO_PERMISSION}: {read.value.role_name}")
+        else:
+            updated["permission"] = read.value.role_name
+        reviewers.append(updated)
+    if not reviewers:
+        reasons.append("no reviewer to read a permission for")
+    if not reasons:
+        return {**report, "reviewers": reviewers}
+    return {
+        **report,
+        "verdict": VERDICT_AMBIGUOUS,
+        "signed_off": False,
+        "reviewers": reviewers,
+        "reasons": [*report["reasons"], *reasons],
+    }
+
+
+async def confirm_permissions(*, report: dict[str, Any], ref: RepositoryRef) -> dict[str, Any]:
+    if report["verdict"] != VERDICT_SQUASH:
+        return report
+    logins = [row["login"] for row in report["reviewers"]]
+    if len(logins) > MAX_PERMISSION_READS:
+        return {
+            **report,
+            "verdict": VERDICT_AMBIGUOUS,
+            "signed_off": False,
+            "reasons": [
+                *report["reasons"],
+                f"ask addresses {len(logins)} reviewers, more than the "
+                f"{MAX_PERMISSION_READS} whose permission is read",
+            ],
+        }
+    permissions = {login: await read_permission(ref=ref, login=login) for login in logins}
+    return apply_permissions(report=report, permissions=permissions)
+
+
 async def squash_answer_status(
     *,
     pr_number: int,
@@ -546,7 +683,10 @@ async def squash_answer_status(
         return node
     local = await read_local_head(cwd=cwd)
     local_head, local_tree = local.value if isinstance(local, SuccessResult) else (None, None)
-    report = summarize(pr=node.value, local_head=local_head, local_tree=local_tree)
+    report = await confirm_permissions(
+        report=summarize(pr=node.value, local_head=local_head, local_tree=local_tree),
+        ref=ref,
+    )
     return ok(
         {
             "pr_number": pr_number,
