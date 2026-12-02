@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import contextlib
-import time
 
 import pytest
 
@@ -732,11 +731,11 @@ class TestCommandPositionRe:
         """GH-2005 review: `sudo -1 1 … 'x` took 3.9 s at 22 pairs."""
         text = head + repeated * size + " 'x"
 
-        start = time.perf_counter()
-        found = command_position_re(program="psql").search(text)
+        with timed_against_reference() as timing:
+            found = command_position_re(program="psql").search(text)
 
         assert found is None
-        assert time.perf_counter() - start < 1.0
+        assert timing.references < WORK_FACTOR
 
     @pytest.mark.parametrize("command", ["grep -E 'a|b' bin/x.sh", "cat python.txt", "mypython"])
     def test_ignores_program_as_an_argument(self, command: str) -> None:
