@@ -139,8 +139,13 @@ def confirm_select(*, job: Any) -> Result[str]:
             "The bq dry run returned no job statistics, so BigQuery's statement "
             "type could not be confirmed. The query was not run."
         )
-    status = job.get("status", {})
-    if not isinstance(status, dict) or "errorResult" in status:
+    status = job.get("status")
+    if not isinstance(status, dict):
+        return err(
+            "The bq dry run returned no job status, so BigQuery's verdict could not "
+            "be confirmed. The query was not run."
+        )
+    if "errorResult" in status:
         return err("The bq dry run reported an error. The query was not run.")
     child_jobs = statistics.get("numChildJobs", "0")
     if str(child_jobs) != "0":
