@@ -14,8 +14,9 @@ program names to look for:
   whose assignments in the same command spell one of the names.
 - :func:`names_spelled_by` reads a computed word by its letters alone.
 
-A computed name in general (``read``, ``printf -v``, ``for``, pipes into
-``xargs``) is not read here; that class stays in #2010.
+A name set by a builtin (``read``, ``printf -v``, ``for``), an array or
+``${!ref}`` is not evaluated: :class:`Unresolved` reads such a program by
+the letters of the whole command. Pipes into ``xargs`` stay in #2010.
 """
 
 from __future__ import annotations
@@ -24,7 +25,7 @@ import fnmatch
 import itertools
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from dev10x.core.domain.common.bash_tokens import without_shell_quoting
 
@@ -58,6 +59,28 @@ _PARAMETER_NAME_RE = re.compile(r"\$\{?[#!]?(?:[A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*
 _REFERENCED_NAME_RE = re.compile(r"\$\{?[#!]?([A-Za-z_][A-Za-z0-9_]*)")
 _MAX_OPERAND_CHARS = 256 * 1024
 _MAX_OPERAND_NAMES = 256
+
+# `${!ref}` and `${arr[1]}`: the walk reads neither indirection nor arrays.
+_INDIRECT_OR_INDEXED_RE = re.compile(r"\$\{(?:!|[A-Za-z_][A-Za-z0-9_]*\[)")
+_ARRAY_ASSIGNMENT_RE = re.compile(r"(?<![\w$])([A-Za-z_][A-Za-z0-9_]*)\+?=\(")
+# A builtin that sets the names among its operands, up to the end of its
+# simple command. Every identifier there counts, options and values too.
+_NAME_SETTING_RE = re.compile(
+    r"\b(?:read|mapfile|readarray|getopts|printf|for|select|declare|typeset|local"
+    r"|export|readonly|let|eval)\b[^;&|\n]*"
+)
+_IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_POSITIONAL_RE = re.compile(r"\$(?:[0-9@*]|\{[0-9@*#])")
+_MAX_NAME_CHARS = 32
+# A keyword in command position is syntax, never a value a name can take:
+# `for t in ruff mypy; do $t src; done` spells dropuser only through `do`
+# and `done`. After `(` a word may be an array item, so it is kept.
+_KEYWORDS_RE = re.compile(
+    r"(?:[ \t]*(?:for|select|while|until|if|then|else|elif|fi|do|done|case|esac)"
+    r"(?![^\s;&|()]))+"
+)
+_COMMAND_SEPARATORS = frozenset(";&|\n")
+_HEREDOC_RE = re.compile(r"<<(?!<)")
 
 _GLOB_CHARS_RE = re.compile(r"[?*\[]")
 _PURE_WILDCARD_RE = re.compile(r"[?*]+")
@@ -130,6 +153,138 @@ def assigned_values(*, text: str) -> dict[str, frozenset[str] | None]:
     return values
 
 
+@dataclass(frozen=True)
+class Unresolved:
+    """Names one command sets in ways :func:`assigned_values` cannot read.
+
+    ``read p``, ``printf -v p``, ``for p in``, ``mapfile p``, ``getopts``,
+    ``declare``-family operands and arrays all set a name that no
+    ``NAME=value`` spells, and the positionals are never known. A program
+    word reading such a name, or using ``${!ref}`` or ``${arr[i]}``, is
+    judged by the letters of the whole command (GH-2010): no cleverer
+    spelling of the value can beat that.
+    """
+
+    names: frozenset[str] = frozenset()
+    assigned: frozenset[str] = frozenset()
+    spelled: frozenset[str] = frozenset()
+    # One verdict per word: each target asks again about the same word.
+    _verdicts: dict[str, bool] = field(default_factory=dict, compare=False, hash=False)
+
+    @classmethod
+    def of(cls, *, command: str, names: frozenset[str]) -> Unresolved:
+        """What ``command`` leaves unresolved; ``names`` are the targets."""
+        text = without_shell_quoting(text=command)
+        found = set(_ARRAY_ASSIGNMENT_RE.findall(text))
+        for match in _NAME_SETTING_RE.finditer(text):
+            found.update(_IDENTIFIER_RE.findall(match.group(0)))
+        return cls(
+            names=frozenset(found),
+            assigned=frozenset(match.group(1) for match in _ASSIGNMENT_RE.finditer(text)),
+            spelled=_spelled_outside_keywords(command=command, names=names),
+        )
+
+    def may_hide(self, *, word: str, names: frozenset[str]) -> bool:
+        """Whether ``word`` reads an unresolved value and the command holds
+        the letters of one of ``names``."""
+        return bool(self.hidden_names(word=word, names=names))
+
+    def hidden_names(self, *, word: str, names: frozenset[str]) -> frozenset[str]:
+        """Which of ``names`` ``word`` may run through an unresolved value."""
+        spelled = self.spelled & names
+        if not spelled:
+            return spelled
+        if word not in self._verdicts:
+            self._verdicts[word] = self._reads_unresolved(word=word)
+        return spelled if self._verdicts[word] else frozenset()
+
+    def _reads_unresolved(self, *, word: str) -> bool:
+        if _INDIRECT_OR_INDEXED_RE.search(word):
+            return True
+        if "/" in _literal_tail(word=word):
+            # `$d/bin/tool` runs `tool`, a literal name the other checks read.
+            return False
+        if _POSITIONAL_RE.search(word):
+            # `set --`, a function call, `sh -c '…' _ x` and `xargs` all set
+            # positionals, so none is read as unset.
+            return True
+        # Quote removal joins a name to the text after it: `$p''db` reads
+        # `p`, yet the lexed word shows `$pdb`. Any prefix may be the name.
+        return any(self._name_unresolved(name=name) for name in _REFERENCED_NAME_RE.findall(word))
+
+    def _name_unresolved(self, *, name: str) -> bool:
+        if name in self.names:
+            return True
+        if name in self.assigned:
+            return False
+        if len(name) > _MAX_NAME_CHARS:
+            return True
+        return any(
+            name[:end] in self.names or name[:end] in self.assigned for end in range(1, len(name))
+        )
+
+
+_NOTHING_UNRESOLVED = Unresolved()
+
+
+def _spelled_outside_keywords(*, command: str, names: frozenset[str]) -> frozenset[str]:
+    """The names whose letters ``command`` holds outside keywords, with
+    printf escapes decoded: ``read p <<< "$(printf '\\x64…')"``.
+
+    A heredoc body is data line by line, so a command holding one keeps
+    every keyword.
+    """
+    kept = command if _HEREDOC_RE.search(command) else _without_keywords(command=command)
+    return names_spelled_by(text=f"{kept} {decoded_escapes(text=kept)}", names=names)
+
+
+def _without_keywords(*, command: str) -> str:
+    """``command`` with each keyword in command position blanked.
+
+    Only an unquoted, unescaped separator opens a command position, so a
+    quoted or escaped value such as ``'x; do y'`` or ``x\\;do`` keeps its
+    letters.
+    """
+    kept: list[str] = []
+    quote = ""
+    at_command = True
+    index = 0
+    while index < len(command):
+        match = _KEYWORDS_RE.match(command, index) if at_command else None
+        if match:
+            kept.append(" ")
+            index = match.end()
+            at_command = False
+            continue
+        char = command[index]
+        escaped = char == "\\" and quote != "'"
+        step = 2 if escaped else 1
+        kept.append(command[index : index + step])
+        index += step
+        if escaped:
+            at_command = False
+        elif quote:
+            quote = "" if char == quote else quote
+        elif char in "'\"":
+            quote = char
+            at_command = False
+        else:
+            at_command = char in _COMMAND_SEPARATORS
+    return "".join(kept)
+
+
+def _literal_tail(*, word: str) -> str:
+    """The text after the last parameter expansion in ``word``."""
+    start = word.rfind("$")
+    if start < 0:
+        return word
+    if word.startswith("{", start + 1):
+        end = word.find("}", start)
+        return "" if end < 0 else word[end + 1 :]
+    match = _IDENTIFIER_RE.match(word, start + 1)
+    return word[match.end() :] if match else word[start + 1 :]
+
+
 @dataclass
 class NameExpansionBudget:
     """Expansions tried across one command, so many words stay linear."""
@@ -147,6 +302,7 @@ def program_may_be(
     values: Values,
     budget: NameExpansionBudget,
     names: frozenset[str],
+    unresolved: Unresolved,
 ) -> bool:
     """Whether ``word`` run as a program may run one of ``names``: it
     globs to one, or the values its references are assigned in this
@@ -155,8 +311,11 @@ def program_may_be(
     A parameter form other than a bare reference (``${x:-dropdb}``,
     ``${x/a/psql}``), or a chain past :data:`_MAX_DEPTH`, is read by its
     letters: its operands, its literal text and every value its names
-    may take (GH-2010).
+    may take. A name set where no assignment spells it is read by the
+    letters of the whole command (GH-2010).
     """
+    if unresolved.may_hide(word=word, names=names):
+        return True
     try:
         candidates = _expansions(word=word, values=values, budget=budget, depth=0)
     except _ReadByLetters:
@@ -347,8 +506,12 @@ def shaped_word_in(*, command: str, names: frozenset[str]) -> bool:
     stripped = without_shell_quoting(text=command)
     values = assigned_values(text=stripped)
     budget = NameExpansionBudget()
+    # Every word is read here, not only programs, so the letters rule for
+    # unresolved names stays with the callers that know the program word.
     return any(
-        program_may_be(word=word, values=values, budget=budget, names=names)
+        program_may_be(
+            word=word, values=values, budget=budget, names=names, unresolved=_NOTHING_UNRESOLVED
+        )
         for word in _TOKEN_SEPARATOR_RE.split(stripped)
         if _SHAPE_HINT_RE.search(word)
     )

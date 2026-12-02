@@ -65,6 +65,7 @@ from dev10x.core.domain.rules.read_only_sql import (
 )
 from dev10x.core.validators._program_names import (
     NameExpansionBudget,
+    Unresolved,
     Values,
     assigned_values,
     bq_starts_a_word,
@@ -1093,14 +1094,17 @@ class _BqNames:
     command: str
     names_bq: bool
     values: Values
+    unresolved: Unresolved
     budget: NameExpansionBudget = field(default_factory=NameExpansionBudget)
 
     @classmethod
     def of(cls, *, command: str, names_bq: bool) -> _BqNames:
+        stripped = without_shell_quoting(text=command)
         return cls(
             command=command,
             names_bq=names_bq,
-            values=assigned_values(text=without_shell_quoting(text=command)),
+            values=assigned_values(text=stripped),
+            unresolved=Unresolved.of(command=command, names=_BQ_NAMES),
         )
 
     def may_run_bq(self, *, word: str) -> bool:
@@ -1110,7 +1114,22 @@ class _BqNames:
             return True
         if self.names_bq and _COMPUTED_WORD_RE.search(word):
             return True
-        return program_may_be(word=word, values=self.values, budget=self.budget, names=_BQ_NAMES)
+        return program_may_be(
+            word=word,
+            values=self.values,
+            budget=self.budget,
+            names=_BQ_NAMES,
+            unresolved=self.unresolved,
+        )
+
+
+def _may_hide_bq(*, command: str) -> bool:
+    """The cheap gate for a bq program set where no assignment spells it:
+    ``for p in b; do ${p}q rm ds.t; done`` (GH-2010)."""
+    return "$" in command and any(
+        names_spelled_by(text=text, names=_BQ_NAMES)
+        for text in _with_escapes_decoded(text=command)
+    )
 
 
 def _check_bq_segment(*, parts: list[str], names: _BqNames) -> HookResult | None:
@@ -1125,8 +1144,9 @@ def _check_bq_segment(*, parts: list[str], names: _BqNames) -> HookResult | None
 def _check_bq_words(*, words: list[str], names: _BqNames) -> HookResult | None:
     if not words or not names.may_run_bq(word=words[0]):
         return None
-    if has_brace_list(word=words[0]):
-        # `{bq,rm,ds.t}` carries its verb inside the word, unread (GH-2010).
+    if has_brace_list(word=words[0]) or names.unresolved.may_hide(word=words[0], names=_BQ_NAMES):
+        # `{bq,rm,ds.t}` and `set -- bq rm ds.t; $@` carry the verb inside
+        # the word, unread (GH-2010).
         return HookResult(message=_bq_write_message(detail=BQ_SHAPED_PROGRAM_DETAIL))
     result = _bq_call_verdict(args=words[1:])
     if result:
@@ -1453,8 +1473,9 @@ COMPUTED_PROGRAM_MSG = (
 
 def _may_compute_a_target(*, command: str) -> bool:
     """The cheap gate: a computed word, and a target's letters somewhere."""
-    return bool(_COMPUTED_HINT_RE.search(command)) and bool(
-        names_spelled_by(text=command, names=_COMPUTED_TARGETS)
+    return bool(_COMPUTED_HINT_RE.search(command)) and any(
+        names_spelled_by(text=text, names=_COMPUTED_TARGETS)
+        for text in _with_escapes_decoded(text=command)
     )
 
 
@@ -1497,12 +1518,17 @@ class _ComputedNames:
     """What one command assigns, for reading the names it computes."""
 
     values: Values
+    unresolved: Unresolved = field(default_factory=Unresolved)
     budget: NameExpansionBudget = field(default_factory=NameExpansionBudget)
     spelled_chars: int = 0
 
     @classmethod
     def of(cls, *, command: str) -> _ComputedNames:
-        return cls(values=assigned_values(text=without_shell_quoting(text=command)))
+        stripped = without_shell_quoting(text=command)
+        return cls(
+            values=assigned_values(text=stripped),
+            unresolved=Unresolved.of(command=command, names=_COMPUTED_TARGETS),
+        )
 
     def target_run(self, *, words: list[str], unit: _MaskedUnit) -> str | None:
         """The target ``words`` may run when its program is computed.
@@ -1522,7 +1548,7 @@ class _ComputedNames:
         elif _MASK in program:
             found = names_spelled_by(
                 text=self._spelled(word=program, unit=unit), names=_COMPUTED_TARGETS
-            )
+            ) | self.unresolved.hidden_names(word=program, names=_COMPUTED_TARGETS)
         elif _COMPUTED_HINT_RE.search(program):
             found = self._expanded_targets(program=program)
         else:
@@ -1559,7 +1585,13 @@ class _ComputedNames:
         )
 
     def _may_be(self, *, program: str, names: frozenset[str]) -> bool:
-        return program_may_be(word=program, values=self.values, budget=self.budget, names=names)
+        return program_may_be(
+            word=program,
+            values=self.values,
+            budget=self.budget,
+            names=names,
+            unresolved=self.unresolved,
+        )
 
 
 def _computed_target_in(*, unit: str, names: _ComputedNames) -> str | None:
@@ -1689,6 +1721,7 @@ class SqlSafetyValidator(ValidatorBase):
             or "postgresql://" in cmd
             or _names_bq(command=cmd)
             or shaped_word_in(command=cmd, names=_BQ_NAMES)
+            or _may_hide_bq(command=cmd)
             or _PG_BINARY_PROBE.found_in(command=cmd)
             or _may_compute_a_target(command=cmd)
             or _KEYSTROKE_RUNNER_PROBE.found_in(command=cmd)
@@ -1794,7 +1827,7 @@ class SqlSafetyValidator(ValidatorBase):
             return self._check_bq_calls(
                 command=command, names=_BqNames.of(command=command, names_bq=True)
             )
-        if shaped_word_in(command=command, names=_BQ_NAMES):
+        if shaped_word_in(command=command, names=_BQ_NAMES) or _may_hide_bq(command=command):
             return self._check_bq_shaped_programs(
                 command=command, names=_BqNames.of(command=command, names_bq=False)
             )
