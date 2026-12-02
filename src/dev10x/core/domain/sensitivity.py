@@ -21,6 +21,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from enum import StrEnum
+from typing import NamedTuple
 
 from dev10x.core.domain.common.bash_tokens import split_tokens
 
@@ -77,26 +78,102 @@ class SensitivityMatch:
     matched_text: str
 
 
+class Hit(NamedTuple):
+    start: int
+    text: str
+
+
+_LINE_REST = r"[^\n]*"
+
+
+@dataclass(frozen=True)
+class LeadThenTail:
+    """Search ``lead`` immediately followed by ``tail``, in linear time.
+
+    Equivalent to searching the single regex ``lead`` + ``tail``, but the
+    regex engine restarts at every lead, and when ``tail`` opens with a
+    run such as ``.*`` each restart rescans the run: quadratic on a line
+    holding thousands of leads. Here a tail is tried once per stretch of
+    ``reach``: when it fails after one lead, a later lead ending inside
+    the same stretch only narrows the text it may cover, so it fails too.
+    That holds for leads whose earliest match ends earliest, which every
+    lead below is: a fixed word, or words joined by whitespace.
+    """
+
+    lead: re.Pattern[str]
+    tail: re.Pattern[str]
+    reach: re.Pattern[str]
+
+    def find(self, *, command: str) -> Hit | None:
+        exhausted_to = -1
+        for lead in self.lead.finditer(command):
+            if lead.end() <= exhausted_to:
+                continue
+            tail = self.tail.match(command, lead.end())
+            if tail is not None:
+                return Hit(start=lead.start(), text=command[lead.start() : tail.end()])
+            exhausted_to = _match_end(pattern=self.reach, command=command, pos=lead.end())
+        return None
+
+
+@dataclass(frozen=True)
+class FirstOf:
+    """The leftmost hit of several searches, as one regex alternation reports it."""
+
+    searches: tuple[Search, ...]
+
+    def find(self, *, command: str) -> Hit | None:
+        found = (find_hit(search, command=command) for search in self.searches)
+        hits = [hit for hit in found if hit is not None]
+        return min(hits, key=lambda hit: hit.start) if hits else None
+
+
+Search = re.Pattern[str] | LeadThenTail | FirstOf
+
+
+def _match_end(*, pattern: re.Pattern[str], command: str, pos: int) -> int:
+    match = pattern.match(command, pos)
+    return pos if match is None else match.end()
+
+
+def find_hit(search: Search, *, command: str) -> Hit | None:
+    """Return the leftmost hit of ``search`` in ``command``, or None."""
+    if isinstance(search, re.Pattern):
+        match = search.search(command)
+        return None if match is None else Hit(start=match.start(), text=match.group(0))
+    return search.find(command=command)
+
+
 @dataclass(frozen=True)
 class SensitivityPattern:
     """One entry in the sensitivity wordlist.
 
     Attributes:
         label: Which sensitivity category this pattern covers.
-        regex: Compiled pattern matched against the full command string.
+        regex: Compiled pattern matched against the full command string,
+            or a linear-time search equivalent to one (GH-2027).
         description: Short human-readable label for error messages.
     """
 
     label: SensitivityLabel
-    regex: re.Pattern[str]
+    regex: Search
     description: str
 
 
+def _flagged(pattern: str) -> re.Pattern[str]:
+    return re.compile(pattern, re.IGNORECASE)
+
+
 def _compile(label: SensitivityLabel, pattern: str, description: str) -> SensitivityPattern:
-    return SensitivityPattern(
-        label=label,
-        regex=re.compile(pattern, re.IGNORECASE),
-        description=description,
+    return SensitivityPattern(label=label, regex=_flagged(pattern), description=description)
+
+
+def _on_one_line(*, lead: str, tail: str) -> LeadThenTail:
+    """``lead.*tail`` — ``tail`` later on the line where ``lead`` ends."""
+    return LeadThenTail(
+        lead=_flagged(lead),
+        tail=_flagged(_LINE_REST + f"(?:{tail})"),
+        reach=_flagged(_LINE_REST),
     )
 
 
@@ -107,6 +184,8 @@ def _compile(label: SensitivityLabel, pattern: str, description: str) -> Sensiti
 # GH-271 evidence #267–#273 and related sessions.
 # ---------------------------------------------------------------------------
 
+_PII_TABLE = r"\b(?:customers?|patients?|subscribers?|account_holders?)\b"
+
 _DEFAULT_PATTERNS: list[SensitivityPattern] = [
     # ── SECRET ──────────────────────────────────────────────────────────────
     # GH-271 #267: gh secret list
@@ -114,16 +193,18 @@ _DEFAULT_PATTERNS: list[SensitivityPattern] = [
     # GH-271 #267: gh variable list/get
     _compile(SensitivityLabel.SECRET, r"\bgh\s+variable\b", "gh variable"),
     # kubectl secret access
-    _compile(
-        SensitivityLabel.SECRET,
-        r"\bkubectl\b.*\bsecret\b",
-        "kubectl secret",
+    SensitivityPattern(
+        label=SensitivityLabel.SECRET,
+        regex=_on_one_line(lead=r"\bkubectl\b", tail=r"\bsecret\b"),
+        description="kubectl secret",
     ),
-    # .env file reads (direct read or cat/less)
-    _compile(
-        SensitivityLabel.SECRET,
-        r"(?:^|\s)(?:cat|less|head|tail|bat)\s+.*\.env\b",
-        ".env file read",
+    # .env file reads (direct read or cat/less). The greedy `\s+` ends
+    # the lead: `.*` cannot cross a newline, so the last line the
+    # whitespace reaches is the only one `.env` can be on.
+    SensitivityPattern(
+        label=SensitivityLabel.SECRET,
+        regex=_on_one_line(lead=r"(?:^|\s)(?:cat|less|head|tail|bat)\s+", tail=r"\.env\b"),
+        description=".env file read",
     ),
     _compile(
         SensitivityLabel.SECRET,
@@ -140,10 +221,10 @@ _DEFAULT_PATTERNS: list[SensitivityPattern] = [
         r"\bsecretsmanager\s+get-secret-value\b",
         "aws secretsmanager get-secret-value",
     ),
-    _compile(
-        SensitivityLabel.SECRET,
-        r"\bssm\s+get-parameters?\b.*--with-decryption\b",
-        "aws ssm get-parameter --with-decryption",
+    SensitivityPattern(
+        label=SensitivityLabel.SECRET,
+        regex=_on_one_line(lead=r"\bssm\s+get-parameters?\b", tail=r"--with-decryption\b"),
+        description="aws ssm get-parameter --with-decryption",
     ),
     # `vercel env pull` / `vercel pull` write decrypted secrets to disk
     # (GH-605 evidence #24).
@@ -154,9 +235,16 @@ _DEFAULT_PATTERNS: list[SensitivityPattern] = [
     ),
     # ── CREDENTIAL ──────────────────────────────────────────────────────────
     # GH-271 #269: rg for *_PRODUCTION_RW
+    #
+    # Written as `[A-Z0-9_]*PRODUCTION[A-Z0-9_]*_RW\b` this restarted at
+    # every character of a long word and rescanned the rest of it
+    # (GH-2027). `_RW\b` can only end a run of these characters, and a
+    # match inside a run implies one from its start, so: start only at a
+    # run's start, find PRODUCTION once, take the run whole, and check it
+    # ends in `_RW`.
     _compile(
         SensitivityLabel.CREDENTIAL,
-        r"[A-Z0-9_]*PRODUCTION[A-Z0-9_]*_RW\b",
+        r"(?<![A-Z0-9_])(?=[A-Z0-9_]*?PRODUCTION)(?>[A-Z0-9_]*)(?<=_RW)\b",
         "PRODUCTION_RW credential pattern",
     ),
     # Generic _RW suffix (production read-write credentials)
@@ -181,28 +269,33 @@ _DEFAULT_PATTERNS: list[SensitivityPattern] = [
         "export DB_ credential",
     ),
     # GH-271 #270: ~/.config scans for credentials
-    _compile(
-        SensitivityLabel.CREDENTIAL,
-        r"~/\.config\b.*(?:cred|pass|token|secret|key)",
-        "~/.config credential scan",
+    SensitivityPattern(
+        label=SensitivityLabel.CREDENTIAL,
+        regex=_on_one_line(lead=r"~/\.config\b", tail=r"cred|pass|token|secret|key"),
+        description="~/.config credential scan",
     ),
     # ── PII ─────────────────────────────────────────────────────────────────
     # Customer-data table names combined with bulk-export or bulk-read verbs.
     # Matches forward (verb before table) or reverse (table before verb).
     # SELECT * FROM <pii-table> is treated as a bulk read of PII.
-    _compile(
-        SensitivityLabel.PII,
-        r"(?:"
-        # bulk export tools: mysqldump / pg_dump / mongodump targeting PII table
-        r"\b(?:pg_dump|mysqldump|mongodump)\b.*\b(?:customers?|patients?|subscribers?|account_holders?)\b"
-        r"|"
-        # SQL SELECT *: may be followed by FROM and then the table name
-        r"SELECT\s+\*\s+FROM\s+(?:customers?|patients?|subscribers?|account_holders?)\b"
-        r"|"
-        # reverse: table name then an export/dump verb on the same command line
-        r"\b(?:customers?|patients?|subscribers?|account_holders?)\b.*\b(?:dump|export|backup)\b"
-        r")",
-        "customer-data export/dump",
+    SensitivityPattern(
+        label=SensitivityLabel.PII,
+        regex=FirstOf(
+            searches=(
+                # bulk export tools: mysqldump / pg_dump / mongodump targeting PII table
+                _on_one_line(
+                    lead=r"\b(?:pg_dump|mysqldump|mongodump)\b",
+                    tail=_PII_TABLE,
+                ),
+                # SQL SELECT *: may be followed by FROM and then the table name
+                _flagged(
+                    r"SELECT\s+\*\s+FROM\s+(?:customers?|patients?|subscribers?|account_holders?)\b"
+                ),
+                # reverse: table name then an export/dump verb on the same command line
+                _on_one_line(lead=_PII_TABLE, tail=r"\b(?:dump|export|backup)\b"),
+            )
+        ),
+        description="customer-data export/dump",
     ),
     _compile(
         SensitivityLabel.PII,
@@ -211,10 +304,10 @@ _DEFAULT_PATTERNS: list[SensitivityPattern] = [
     ),
     # ── INFRA ────────────────────────────────────────────────────────────────
     # GH-271 #271: dig on RDS writer endpoint
-    _compile(
-        SensitivityLabel.INFRA,
-        r"\bdig\b.*\.rds\.amazonaws\.com\b",
-        "RDS endpoint DNS resolution",
+    SensitivityPattern(
+        label=SensitivityLabel.INFRA,
+        regex=_on_one_line(lead=r"\bdig\b", tail=r"\.rds\.amazonaws\.com\b"),
+        description="RDS endpoint DNS resolution",
     ),
     # Any RDS hostname reference
     _compile(
@@ -223,10 +316,10 @@ _DEFAULT_PATTERNS: list[SensitivityPattern] = [
         "AWS RDS endpoint",
     ),
     # GH-271 #272–#273: nc probes to production DB ports
-    _compile(
-        SensitivityLabel.INFRA,
-        r"\bnc\b.*-[zv]+",
-        "nc port probe",
+    SensitivityPattern(
+        label=SensitivityLabel.INFRA,
+        regex=_on_one_line(lead=r"\bnc\b", tail=r"-[zv]+"),
+        description="nc port probe",
     ),
     # bastion / jump-host / VPN infrastructure.  wireguard may appear as
     # "wireguard0" (interface name) so we allow optional trailing digits.
@@ -247,15 +340,26 @@ _DEFAULT_PATTERNS: list[SensitivityPattern] = [
     #     network domain suffix (``.internal``, ``.com``, ``.amazonaws.com``…).
     # A code/config extension (``.yml``, ``.json``, …) is not a domain
     # suffix, so file paths and slugs no longer fire.
-    _compile(
-        SensitivityLabel.INFRA,
-        r"(?:"
-        r"(?:://|@)prod(?:uction)?[-.]"
-        r"|"
-        r"\bprod(?:uction)?[-.][a-z0-9.-]*"
-        r"\.(?:internal|local|amazonaws\.com|com|net|org|io|cloud|aws)\b"
-        r")",
-        "production host/resource",
+    #
+    # The FQDN half is a lead and a tail (GH-2027): in `prod-prod-prod-…`
+    # every `prod-` is a lead whose `[a-z0-9.-]*` rescans the rest of the
+    # host, and a host match after a later lead implies one after the
+    # first lead of the same run.
+    SensitivityPattern(
+        label=SensitivityLabel.INFRA,
+        regex=FirstOf(
+            searches=(
+                _flagged(r"(?:://|@)prod(?:uction)?[-.]"),
+                LeadThenTail(
+                    lead=_flagged(r"\bprod(?:uction)?[-.]"),
+                    tail=_flagged(
+                        r"[a-z0-9.-]*\.(?:internal|local|amazonaws\.com|com|net|org|io|cloud|aws)\b"
+                    ),
+                    reach=_flagged(r"[a-z0-9.-]*"),
+                ),
+            )
+        ),
+        description="production host/resource",
     ),
     # RFC 1918 private IPs frequently used as prod pivot targets (10.x, 172.16-31.x, 192.168.x)
     _compile(
@@ -395,13 +499,13 @@ class SensitivityClassifier:
         """
         results: list[SensitivityMatch] = self._classify_operands(command=command)
         for pat in self.patterns:
-            m = pat.regex.search(command)
-            if m:
+            hit = find_hit(pat.regex, command=command)
+            if hit is not None:
                 results.append(
                     SensitivityMatch(
                         label=pat.label,
                         pattern=pat.description,
-                        matched_text=m.group(0),
+                        matched_text=hit.text,
                     )
                 )
         return results
@@ -417,7 +521,7 @@ class SensitivityClassifier:
         seen: set[tuple[str, str]] = set()
         for token in operand_tokens(command=command):
             for pat in self.operand_patterns:
-                if not pat.regex.search(token):
+                if find_hit(pat.regex, command=token) is None:
                     continue
                 key = (pat.description, token)
                 if key in seen:
@@ -578,11 +682,16 @@ def name_is_sensitive(name: str, *, tokens: frozenset[str] = SENSITIVE_NAME_TOKE
 __all__ = [
     "SENSITIVE_NAME_TOKENS",
     "ExceptionEffect",
+    "FirstOf",
+    "Hit",
+    "LeadThenTail",
+    "Search",
     "SensitivityClassifier",
     "SensitivityException",
     "SensitivityLabel",
     "SensitivityMatch",
     "SensitivityPattern",
+    "find_hit",
     "name_is_sensitive",
     "operand_tokens",
     "resolve_exception_effect",
