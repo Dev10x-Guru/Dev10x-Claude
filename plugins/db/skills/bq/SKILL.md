@@ -70,7 +70,8 @@ Pass `project_id` to bill a project other than the gcloud default, and
 
 ## Safety rules
 
-The tool refuses before `bq` runs, so a refusal costs nothing:
+The lexer checks refuse before `bq` runs, and the dry-run check refuses
+before the query runs, so a refusal executes nothing:
 
 1. **One SELECT or WITH statement only.**
    Multi-statement scripts, DML, DDL, `MERGE`, `EXPORT DATA`,
@@ -84,13 +85,25 @@ The tool refuses before `bq` runs, so a refusal costs nothing:
    quotes; rephrase the literal (for example `CONCAT('ca', 'll')`).
    The rules are the same ones the DX004 hook applies to `bq query`
    (`dev10x.core.domain.rules.read_only_sql`).
-2. **No hidden flags.**
+2. **BigQuery confirms the statement type.**
+   Every `bq_query` call first dry-runs the same SQL with the same
+   project, location and flags; a dry run executes nothing.
+   The query runs only when BigQuery reports
+   `statistics.query.statementType` `SELECT` and no child jobs.
+   These dry-run results refuse with `blocked: true`: any other
+   statement type (`SCRIPT`, DML, DDL, `EXPORT_DATA`), child jobs,
+   a missing or malformed `statistics` field, and an `errorResult`.
+   A dry run that fails or times out also stops the query, and its
+   error starts with `The bq dry run failed`.
+   This layer adds to the lexer above and never replaces it.
+   Each query costs one extra API round-trip.
+3. **No hidden flags.**
    `~/.bigqueryrc`, `BIGQUERYRC` and `FLAGS_*` are not read, so they
    cannot add `--destination_table` or `--replace`.
-3. **Cost cap.**
+4. **Cost cap.**
    `maximum_bytes_billed` defaults to 10 GiB and is capped at 1 TiB.
    A query over the cap fails in BigQuery without billing.
-4. **Bounded wait.** The tool stops waiting for `bq` after 120 seconds.
+5. **Bounded wait.** The tool stops waiting for `bq` after 120 seconds.
    [Verify] whether the BigQuery job keeps running server-side; the
    byte cap still bounds what it can bill.
 

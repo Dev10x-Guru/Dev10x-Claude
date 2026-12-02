@@ -372,9 +372,34 @@ class TestServerDbBigqueryWrappers:
     async def test_bq_query_returns_rows(self, bq_run: MagicMock) -> None:
         from dev10x.db.mcp.server_db import bq_query
 
+        bq_run.side_effect = [
+            MagicMock(
+                returncode=0,
+                stdout=json.dumps({"statistics": {"query": {"statementType": "SELECT"}}}),
+                stderr="",
+            ),
+            bq_run.return_value,
+        ]
+
         result = await bq_query(sql="SELECT 1 AS n", max_rows=10)
 
         assert result == {"rows": [{"n": 1}], "row_count": 1, "max_rows": 10, "truncated": False}
+        assert ["--dry_run" in call.args[0] for call in bq_run.call_args_list] == [True, False]
+
+    @pytest.mark.asyncio
+    async def test_bq_query_refuses_a_non_select_dry_run(self, bq_run: MagicMock) -> None:
+        from dev10x.db.mcp.server_db import bq_query
+
+        bq_run.return_value = MagicMock(
+            returncode=0,
+            stdout=json.dumps({"statistics": {"query": {"statementType": "SCRIPT"}}}),
+            stderr="",
+        )
+
+        result = await bq_query(sql="SELECT 1 AS n")
+
+        assert result["blocked"] is True
+        assert bq_run.call_count == 1
 
     @pytest.mark.asyncio
     async def test_bq_query_blocks_writes(self, bq_run: MagicMock) -> None:

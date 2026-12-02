@@ -14,18 +14,44 @@ from dev10x.core.domain.common.result import ErrorResult, SuccessResult
 from dev10x.db import bigquery
 
 
+def dry_run_job(*, statement_type: str = "SELECT", **statistics: Any) -> str:
+    return json.dumps(
+        {
+            "status": {"state": "DONE"},
+            "statistics": {
+                "totalBytesProcessed": "42",
+                "query": {"statementType": statement_type, "totalBytesProcessed": "42"},
+                **statistics,
+            },
+        }
+    )
+
+
+SELECT_JOB = dry_run_job()
+
+
 @dataclass
 class FakeBq:
     stdout: str = "[]"
     stderr: str = ""
     returncode: int = 0
     raises: BaseException | None = None
+    dry_run_stdout: str = SELECT_JOB
+    dry_run_returncode: int = 0
+    dry_run_stderr: str = ""
     calls: list[dict[str, Any]] = field(default_factory=list)
 
     def __call__(self, args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         self.calls.append({"args": args, **kwargs})
         if self.raises is not None:
             raise self.raises
+        if "--dry_run" in args:
+            return subprocess.CompletedProcess(
+                args=args,
+                returncode=self.dry_run_returncode,
+                stdout=self.dry_run_stdout,
+                stderr=self.dry_run_stderr,
+            )
         return subprocess.CompletedProcess(
             args=args, returncode=self.returncode, stdout=self.stdout, stderr=self.stderr
         )
@@ -33,6 +59,10 @@ class FakeBq:
     @property
     def argv(self) -> list[str]:
         return self.calls[-1]["args"]
+
+    @property
+    def argvs(self) -> list[list[str]]:
+        return [call["args"] for call in self.calls]
 
 
 @pytest.fixture
@@ -56,23 +86,137 @@ class TestQuery:
             "max_rows": 100,
             "truncated": False,
         }
-        assert fake_bq.argv == [
-            "bq",
-            *ISOLATION,
+        query_flags = [
             "query",
             "--nouse_legacy_sql",
             "--max_rows=100",
             f"--maximum_bytes_billed={bigquery.DEFAULT_MAX_BYTES_BILLED}",
             "--job_timeout_ms=120000",
-            "--",
-            "SELECT id FROM p.d.t",
         ]
-        assert fake_bq.calls[-1]["timeout"] == bigquery.BQ_TIMEOUT_SECONDS
-        assert fake_bq.calls[-1]["stdin"] == subprocess.DEVNULL
+        assert fake_bq.argvs == [
+            ["bq", *ISOLATION, *query_flags, "--dry_run", "--", "SELECT id FROM p.d.t"],
+            ["bq", *ISOLATION, *query_flags, "--", "SELECT id FROM p.d.t"],
+        ]
+        assert [call["timeout"] for call in fake_bq.calls] == [bigquery.BQ_TIMEOUT_SECONDS] * 2
+        assert [call["stdin"] for call in fake_bq.calls] == [subprocess.DEVNULL] * 2
+
+    def test_dry_runs_with_the_same_project_and_location(self, fake_bq: FakeBq) -> None:
+        bigquery.query(sql="SELECT 1", project_id="my-project", location="EU")
+
+        assert fake_bq.argvs[0] == [*fake_bq.argvs[1][:-2], "--dry_run", "--", "SELECT 1"]
+        assert fake_bq.argvs[1][4:6] == ["--project_id=my-project", "--location=EU"]
+
+    @pytest.mark.parametrize(
+        ("dry_run_stdout", "reason"),
+        [
+            pytest.param(dry_run_job(statement_type="SCRIPT"), "'SCRIPT'", id="script"),
+            pytest.param(dry_run_job(statement_type="DELETE"), "'DELETE'", id="dml"),
+            pytest.param(dry_run_job(statement_type="MERGE"), "'MERGE'", id="merge"),
+            pytest.param(
+                dry_run_job(statement_type="CREATE_TABLE_AS_SELECT"),
+                "'CREATE_TABLE_AS_SELECT'",
+                id="ctas",
+            ),
+            pytest.param(dry_run_job(statement_type="EXPORT_DATA"), "'EXPORT_DATA'", id="export"),
+            pytest.param(dry_run_job(statement_type="select"), "'select'", id="lowercase"),
+            pytest.param(dry_run_job(statement_type=""), "''", id="empty-type"),
+            pytest.param(dry_run_job(numChildJobs="2"), "child job", id="child-jobs"),
+            pytest.param(dry_run_job(numChildJobs=1), "child job", id="child-jobs-int"),
+            pytest.param(dry_run_job(numChildJobs=None), "child job", id="child-jobs-null"),
+            pytest.param(
+                json.dumps({"statistics": {"query": {}}}), "None", id="missing-statement-type"
+            ),
+            pytest.param(
+                json.dumps({"statistics": {"query": {"statementType": ["SELECT"]}}}),
+                "['SELECT']",
+                id="list-statement-type",
+            ),
+            pytest.param(json.dumps({"statistics": {"query": "SELECT"}}), "None", id="query-str"),
+            pytest.param(json.dumps({"statistics": {}}), "None", id="missing-query-stats"),
+            pytest.param(
+                json.dumps({"statistics": "SELECT"}), "no job statistics", id="stats-str"
+            ),
+            pytest.param(json.dumps({"status": {}}), "no job statistics", id="missing-stats"),
+            pytest.param(
+                json.dumps([{"statementType": "SELECT"}]), "no job statistics", id="list"
+            ),
+            pytest.param("Query successfully validated.", "no job statistics", id="not-json"),
+            pytest.param("", "no job statistics", id="empty-output"),
+            pytest.param(json.dumps("SELECT"), "no job statistics", id="json-string"),
+            pytest.param(
+                json.dumps(
+                    {
+                        "status": {"errorResult": {"reason": "invalid"}},
+                        "statistics": {"query": {"statementType": "SELECT"}},
+                    }
+                ),
+                "reported an error",
+                id="error-result",
+            ),
+            pytest.param(
+                json.dumps(
+                    {"status": "DONE", "statistics": {"query": {"statementType": "SELECT"}}}
+                ),
+                "reported an error",
+                id="status-not-a-dict",
+            ),
+        ],
+    )
+    def test_refuses_when_the_dry_run_does_not_prove_a_select(
+        self, fake_bq: FakeBq, dry_run_stdout: str, reason: str
+    ) -> None:
+        fake_bq.dry_run_stdout = dry_run_stdout
+
+        result = bigquery.query(sql="SELECT 1")
+
+        assert isinstance(result, ErrorResult)
+        assert result.details["blocked"] is True
+        assert reason in result.error
+        assert [argv[-3:] for argv in fake_bq.argvs] == [["--dry_run", "--", "SELECT 1"]]
+
+    @pytest.mark.parametrize(
+        ("returncode", "raises", "expected"),
+        [
+            pytest.param(1, None, "Syntax error", id="non-zero-exit"),
+            pytest.param(
+                0, subprocess.TimeoutExpired(cmd="bq", timeout=1), "Please try again", id="timeout"
+            ),
+            pytest.param(0, FileNotFoundError("bq"), "bq CLI was not found", id="missing-bq"),
+        ],
+    )
+    def test_never_runs_the_query_when_the_dry_run_fails(
+        self,
+        fake_bq: FakeBq,
+        returncode: int,
+        raises: BaseException | None,
+        expected: str,
+    ) -> None:
+        fake_bq.dry_run_returncode, fake_bq.dry_run_stderr = returncode, "Syntax error"
+        fake_bq.raises = raises
+
+        result = bigquery.query(sql="SELECT 1")
+
+        assert isinstance(result, ErrorResult)
+        assert result.error.startswith("The bq dry run failed, so the query did not run.")
+        assert expected in result.error
+        assert len(fake_bq.calls) == 1
+
+    def test_accepts_zero_child_jobs(self, fake_bq: FakeBq) -> None:
+        fake_bq.dry_run_stdout = dry_run_job(numChildJobs="0")
+
+        assert isinstance(bigquery.query(sql="SELECT 1"), SuccessResult)
+        assert len(fake_bq.calls) == 2
+
+    def test_refuses_a_non_select_dry_run_request_too(self, fake_bq: FakeBq) -> None:
+        fake_bq.dry_run_stdout = dry_run_job(statement_type="SCRIPT")
+
+        result = bigquery.query(sql="SELECT 1", dry_run=True)
+
+        assert isinstance(result, ErrorResult)
+        assert result.details["blocked"] is True
+        assert len(fake_bq.calls) == 1
 
     def test_passes_project_location_and_dry_run(self, fake_bq: FakeBq) -> None:
-        fake_bq.stdout = json.dumps({"statistics": {"totalBytesProcessed": "42"}})
-
         result = bigquery.query(
             sql="WITH a AS (SELECT 1) SELECT * FROM a",
             project_id="my-project",
@@ -83,12 +227,9 @@ class TestQuery:
         )
 
         assert isinstance(result, SuccessResult)
-        assert result.value == {
-            "dry_run": True,
-            "job": {"statistics": {"totalBytesProcessed": "42"}},
-        }
+        assert result.value == {"dry_run": True, "job": json.loads(SELECT_JOB)}
         assert fake_bq.argv[4:7] == ["--project_id=my-project", "--location=EU", "query"]
-        assert "--dry_run" in fake_bq.argv
+        assert [argv.count("--dry_run") for argv in fake_bq.argvs] == [1]
 
     def test_relays_a_bq_failure(self, fake_bq: FakeBq) -> None:
         fake_bq.returncode, fake_bq.stderr = 1, "Quota exceeded"
