@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import shlex
-import time
 
 import pytest
 
@@ -11,10 +10,8 @@ from dev10x.core.domain import HookResult
 from dev10x.core.validators import sql_safety
 from dev10x.core.validators.sql_safety import SqlSafetyValidator
 from tests.fakers import BashHookInputFaker
-from tests.work_reference import WORK_FACTOR, timed_against_reference
+from tests.work_reference import WORK_FACTOR, Timing, timed_against_reference
 
-# Generous: the hook is killed at 10 s, and a killed hook is not a block.
-_FAST_ENOUGH_SECONDS = 1.0
 _TOO_COMPLEX = "too complex for DX004"
 
 
@@ -442,12 +439,11 @@ class TestBigQueryFlagFiles:
 
     def test_flag_file_lists_block_fast(self, validator: SqlSafetyValidator) -> None:
         command = "bq " + "--flagfile=f.txt " * 5000 + "query 'SELECT 1'"
-        started = time.perf_counter()
-
-        result = validator.validate(inp=_make_input(command=command))
+        with timed_against_reference() as timing:
+            result = validator.validate(inp=_make_input(command=command))
 
         assert result is not None
-        assert time.perf_counter() - started < _FAST_ENOUGH_SECONDS
+        assert timing.references < WORK_FACTOR
 
 
 class TestBigQueryHelp:
@@ -633,11 +629,10 @@ class TestBigQueryWriteVerbs:
         ],
     )
     def test_long_flag_runs_finish_fast(self, validator: SqlSafetyValidator, command: str) -> None:
-        started = time.perf_counter()
+        with timed_against_reference() as timing:
+            validator.validate(inp=_make_input(command=command))
 
-        validator.validate(inp=_make_input(command=command))
-
-        assert time.perf_counter() - started < _FAST_ENOUGH_SECONDS
+        assert timing.references < WORK_FACTOR
 
 
 class TestDirectConnection:
@@ -1521,10 +1516,10 @@ class TestSqlValidation:
         assert result is not None
 
 
-def _timed_validate(*, command: str) -> tuple[HookResult | None, float]:
-    start = time.perf_counter()
-    result = SqlSafetyValidator().validate(inp=_make_input(command=command))
-    return result, time.perf_counter() - start
+def _timed_validate(*, command: str) -> tuple[HookResult | None, Timing]:
+    with timed_against_reference() as timing:
+        result = SqlSafetyValidator().validate(inp=_make_input(command=command))
+    return result, timing
 
 
 def _nested_shell_strings(*, payload: str, levels: int) -> str:
@@ -1560,21 +1555,21 @@ class TestExpansionCaps:
 
     @pytest.mark.parametrize("size", [32, 64, 5000])
     def test_assignment_chain_is_blocked_quickly(self, size: int) -> None:
-        result, elapsed = _timed_validate(
+        result, timing = _timed_validate(
             command="A" + "=b" * size + "; psql -d prod -c 'DROP TABLE t' #dropdb"
         )
 
         assert result is not None
-        assert elapsed < _FAST_ENOUGH_SECONDS
+        assert timing.references < WORK_FACTOR
 
     @pytest.mark.parametrize("size", [60, 1000, 2000])
     def test_unknown_program_operands_are_blocked_quickly(self, size: int) -> None:
-        result, elapsed = _timed_validate(
+        result, timing = _timed_validate(
             command="bash -c 'cd /; psql -d prod -c \"DROP TABLE t\"'; ./x" + " ./a" * size
         )
 
         assert result is not None
-        assert elapsed < _FAST_ENOUGH_SECONDS
+        assert timing.references < WORK_FACTOR
 
     def test_unit_cap_blocks(self) -> None:
         command = "; ".join(f"eval 'echo {i}'" for i in range(600)) + "; echo psql"
@@ -1618,17 +1613,17 @@ class TestExpansionCaps:
     )
     def test_long_unparseable_part_blocks_quickly(self, head: str) -> None:
         """An unparseable part over the fallback cap never reaches the regex."""
-        result, elapsed = _timed_validate(command=head + " -o a" * 1000)
+        result, timing = _timed_validate(command=head + " -o a" * 1000)
 
         assert result is not None
         assert _TOO_COMPLEX in result.message
-        assert elapsed < _FAST_ENOUGH_SECONDS
+        assert timing.references < WORK_FACTOR
 
     def test_ssh_shaped_unparseable_part_under_the_cap_is_judged_quickly(self) -> None:
-        result, elapsed = _timed_validate(command="ssh" + " -o a" * 700 + " 'x psql")
+        result, timing = _timed_validate(command="ssh" + " -o a" * 700 + " 'x psql")
 
         assert result is not None
-        assert elapsed < _FAST_ENOUGH_SECONDS
+        assert timing.references < WORK_FACTOR
 
     def test_unknown_program_operand_cap_blocks(self) -> None:
         result, _ = _timed_validate(command="./x " + "a " * 65 + "psql")

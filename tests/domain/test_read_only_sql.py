@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import time
-
 import pytest
 
 from dev10x.core.domain.common.result import ErrorResult, SuccessResult
@@ -14,6 +12,7 @@ from dev10x.core.domain.rules.read_only_sql import (
     validate_bigquery_statement,
     validate_read_only_sql,
 )
+from tests.work_reference import WORK_FACTOR, timed_against_reference
 
 
 class TestValidateReadOnlySql:
@@ -113,11 +112,10 @@ class TestStatementCheckIsLinear:
         ],
     )
     def test_finishes_in_milliseconds(self, sql: str) -> None:
-        started = time.perf_counter()
-        validate_bigquery_sql(sql)
-        elapsed = time.perf_counter() - started
+        with timed_against_reference() as timing:
+            validate_bigquery_sql(sql)
 
-        assert elapsed < 0.05
+        assert timing.references < WORK_FACTOR
 
     def test_refuses_over_the_cap(self) -> None:
         result = validate_bigquery_statement("SELECT " + "a" * MAX_STATEMENT_CHARS)
