@@ -375,7 +375,12 @@ class TestServerDbBigqueryWrappers:
         bq_run.side_effect = [
             MagicMock(
                 returncode=0,
-                stdout=json.dumps({"statistics": {"query": {"statementType": "SELECT"}}}),
+                stdout=json.dumps(
+                    {
+                        "status": {"state": "DONE"},
+                        "statistics": {"query": {"statementType": "SELECT"}},
+                    }
+                ),
                 stderr="",
             ),
             bq_run.return_value,

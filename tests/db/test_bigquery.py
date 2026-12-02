@@ -124,15 +124,65 @@ class TestQuery:
             pytest.param(dry_run_job(numChildJobs=1), "child job", id="child-jobs-int"),
             pytest.param(dry_run_job(numChildJobs=None), "child job", id="child-jobs-null"),
             pytest.param(
-                json.dumps({"statistics": {"query": {}}}), "None", id="missing-statement-type"
+                json.dumps(
+                    {
+                        "status": {"state": "DONE"},
+                        "statistics": {"query": {"statementType": "SCRIPT"}},
+                    }
+                ),
+                "'SCRIPT'",
+                id="script-without-num-child-jobs",
             ),
             pytest.param(
-                json.dumps({"statistics": {"query": {"statementType": ["SELECT"]}}}),
+                json.dumps(
+                    {
+                        "status": {"state": "DONE"},
+                        "statistics": {"query": {"statementType": "UPDATE"}},
+                    }
+                ),
+                "'UPDATE'",
+                id="dml-without-num-child-jobs",
+            ),
+            pytest.param(
+                json.dumps({"status": {"state": "DONE"}, "statistics": {"query": {}}}),
+                "None",
+                id="missing-statement-type",
+            ),
+            pytest.param(
+                json.dumps(
+                    {
+                        "status": {"state": "DONE"},
+                        "statistics": {"query": {"statementType": ["SELECT"]}},
+                    }
+                ),
                 "['SELECT']",
                 id="list-statement-type",
             ),
-            pytest.param(json.dumps({"statistics": {"query": "SELECT"}}), "None", id="query-str"),
-            pytest.param(json.dumps({"statistics": {}}), "None", id="missing-query-stats"),
+            pytest.param(
+                json.dumps({"status": {"state": "DONE"}, "statistics": {"query": "SELECT"}}),
+                "None",
+                id="query-str",
+            ),
+            pytest.param(
+                json.dumps({"status": {"state": "DONE"}, "statistics": {}}),
+                "None",
+                id="missing-query-stats",
+            ),
+            pytest.param(
+                json.dumps({"statistics": {"query": {"statementType": "SELECT"}}}),
+                "no job status",
+                id="missing-status",
+            ),
+            pytest.param(
+                json.dumps({"status": None, "statistics": {"query": {"statementType": "SELECT"}}}),
+                "no job status",
+                id="status-null",
+            ),
+            pytest.param(
+                json.dumps({"status": [], "statistics": {"query": {"statementType": "SELECT"}}}),
+                "no job status",
+                id="status-list",
+            ),
             pytest.param(
                 json.dumps({"statistics": "SELECT"}), "no job statistics", id="stats-str"
             ),
@@ -157,7 +207,7 @@ class TestQuery:
                 json.dumps(
                     {"status": "DONE", "statistics": {"query": {"statementType": "SELECT"}}}
                 ),
-                "reported an error",
+                "no job status",
                 id="status-not-a-dict",
             ),
         ],

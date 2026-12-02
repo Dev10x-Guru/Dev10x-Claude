@@ -92,7 +92,8 @@ before the query runs, so a refusal executes nothing:
    `statistics.query.statementType` `SELECT` and no child jobs.
    These dry-run results refuse with `blocked: true`: any other
    statement type (`SCRIPT`, DML, DDL, `EXPORT_DATA`), child jobs,
-   a missing or malformed `statistics` field, and an `errorResult`.
+   a missing or malformed `statistics` or `status` field, and an
+   `errorResult`.
    A dry run that fails or times out also stops the query, and its
    error starts with `The bq dry run failed`.
    This layer adds to the lexer above and never replaces it.
