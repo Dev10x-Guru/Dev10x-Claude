@@ -49,8 +49,13 @@ async def bq_query(
     Only a single SELECT or WITH statement is accepted; DML, DDL,
     scripting, MERGE, EXPORT DATA, LOAD DATA, CALL, EXECUTE IMMEDIATE and
     EXTERNAL_QUERY are refused before bq runs, by a lexer that knows every
-    GoogleSQL quote and comment form. ~/.bigqueryrc is not read, so it
-    cannot add a destination table. The job times out server-side at 120 s.
+    GoogleSQL quote and comment form. Every call then dry-runs the same
+    text with the same flags (GH-2019): it is refused unless BigQuery's
+    own parser reports statistics.query.statementType "SELECT" with no
+    child jobs, and a dry run that fails, times out or returns output
+    without that field also refuses. The real query never runs without
+    a passing dry run. ~/.bigqueryrc is not read, so it cannot add a
+    destination table. The job times out server-side at 120 s.
 
     Args:
         sql: One Standard SQL SELECT/WITH statement. Address tables as
@@ -59,7 +64,7 @@ async def bq_query(
         location: Job location (e.g. US, EU), when the dataset needs one.
         max_rows: Rows to return, 1-10000.
         maximum_bytes_billed: Byte cap on the job, 1 B-1 TiB (default 10 GiB).
-        dry_run: Validate and estimate bytes processed without running.
+        dry_run: Return the dry-run job (bytes processed) without running.
 
     Returns:
         Dictionary with keys: rows (list), row_count (int), max_rows (int),

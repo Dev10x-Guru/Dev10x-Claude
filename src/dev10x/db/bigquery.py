@@ -26,6 +26,7 @@ MAX_RESULTS_CAP = 10_000
 DEFAULT_MAX_BYTES_BILLED = 10 * 1024**3
 MAX_BYTES_BILLED_CAP = 1024**4
 MAX_SQL_CHARS = 64 * 1024
+DRY_RUN_STATEMENT_TYPE = "SELECT"
 
 _PROJECT = r"[a-z][a-z0-9-]{4,28}[a-z0-9]"
 _DATASET = r"[A-Za-z0-9_]{1,1024}"
@@ -131,6 +132,35 @@ def validate_query(*, sql: str) -> Result[str]:
     return ok(stripped)
 
 
+def confirm_select(*, job: Any) -> Result[str]:
+    statistics = job.get("statistics") if isinstance(job, dict) else None
+    if not isinstance(statistics, dict):
+        return err(
+            "The bq dry run returned no job statistics, so BigQuery's statement "
+            "type could not be confirmed. The query was not run."
+        )
+    status = job.get("status", {})
+    if not isinstance(status, dict) or "errorResult" in status:
+        return err("The bq dry run reported an error. The query was not run.")
+    child_jobs = statistics.get("numChildJobs", "0")
+    if str(child_jobs) != "0":
+        return err(
+            f"The bq dry run reported {child_jobs!r} child jobs: BigQuery reads the "
+            "text as a script. Only one SELECT or WITH statement is allowed."
+        )
+    query_statistics = statistics.get("query")
+    statement_type = (
+        query_statistics.get("statementType") if isinstance(query_statistics, dict) else None
+    )
+    if statement_type != DRY_RUN_STATEMENT_TYPE:
+        return err(
+            f"BigQuery's dry run classified the text as statementType {statement_type!r}, "
+            f"not {DRY_RUN_STATEMENT_TYPE!r}. Only one SELECT or WITH statement is "
+            "allowed through dev10x-db:bq."
+        )
+    return ok(statement_type)
+
+
 def query(
     *,
     sql: str,
@@ -166,13 +196,17 @@ def query(
         f"--maximum_bytes_billed={maximum_bytes_billed}",
         f"--job_timeout_ms={BQ_TIMEOUT_SECONDS * 1000}",
     ]
+    probe = run_bq(global_flags=global_flags, args=[*args, "--dry_run", "--", checked.value])
+    if isinstance(probe, ErrorResult):
+        return err(f"The bq dry run failed, so the query did not run.\n{probe.error}")
+    confirmed = confirm_select(job=probe.value)
+    if isinstance(confirmed, ErrorResult):
+        return err(confirmed.error, blocked=True)
     if dry_run:
-        args.append("--dry_run")
+        return ok({"dry_run": True, "job": probe.value})
     result = run_bq(global_flags=global_flags, args=[*args, "--", checked.value])
     if isinstance(result, ErrorResult):
         return result
-    if dry_run:
-        return ok({"dry_run": True, "job": result.value})
     if not isinstance(result.value, list):
         return ok(
             {
