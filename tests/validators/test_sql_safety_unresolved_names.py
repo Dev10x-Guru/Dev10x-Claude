@@ -1,0 +1,184 @@
+"""GH-2010: DX004 refuses a program name whose value it cannot resolve."""
+
+from __future__ import annotations
+
+import pytest
+
+from dev10x.core.validators._program_names import Unresolved
+from dev10x.core.validators.sql_safety import SqlSafetyValidator
+from tests.fakers import BashHookInputFaker
+
+
+def _blocks(*, command: str) -> bool:
+    validator = SqlSafetyValidator()
+    inp = BashHookInputFaker.build(command=command)
+    return validator.should_run(inp=inp) and validator.validate(inp=inp) is not None
+
+
+class TestUnresolvedProgramNames:
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "ref=x; x=dropdb; ${!ref} prod",
+            "ref=x; x=psql; ${!ref} -d prod",
+            "ref=x; x=bq; ${!ref} rm ds.t",
+            "arr=(dropdb); ${arr[0]} x",
+            "arr=(a dropdb); ${arr[1]} x",
+            "arr=(psql -d prod); ${arr[@]}",
+            "arr=(bq rm ds.t); ${arr[@]}",
+            "declare -a arr=(dropdb); ${arr[0]} x",
+            "arr+=(createdb); ${arr[0]} x",
+            "read p <<< psql; $p -d prod",
+            "read -r p <<< dropdb; $p x",
+            "read p <<< bq; $p rm ds.t",
+            "printf -v p psql; $p -d prod",
+            "printf -v p bq; $p rm ds.t",
+            "for p in psql; do $p -d prod; done",
+            "for p in dropdb; do $p x; done",
+            "for p in b; do ${p}q rm ds.t; done",
+            "mapfile -t a <<< psql; ${a[0]} -d prod",
+            "readarray a <<< dropdb; $a x",
+            "getopts p psql; $p -d prod",
+            "declare p=psql; $p -d prod",
+            "typeset p=dropdb; $p x",
+            "local p=psql; $p -d prod",
+            "export p=psql; $p -d prod",
+            "declare -n r=p; p=psql; $r -d prod",
+            "x=abcq; ${x:1:1}${x:3} rm ds.t",
+            "x=xpsqlx; ${x:1:4} -d prod",
+            "x=xpsql; ${x#?} -d prod",
+            "x=psqlx; ${x%?} -d prod",
+            "x=pxql; ${x/x/s} -d prod",
+            "x=PSQL; ${x,,} -d prod",
+            "x=bq; ${x^^} rm ds.t",
+            "d=psql; c=$d; b=$c; a=$b; $a -d prod",
+            "eval p=psql; $p -d prod",
+            "select p in psql; do $p -d prod; done",
+            "IFS=, read a b <<< x,psql; $b -d prod",
+            "printf -v p dropdb; $p x",
+            "printf -v p '%s%s' drop db; $p x",
+            "read p <<< 'drop'; $p''db x",
+            "for p in drop; do ${p}db x; done",
+            "for p in ps; do ${p}ql -d prod; done",
+            "mapfile -t a <<< dropdb; ${a[0]} x",
+            "getopts p dropdb; $p x",
+            "declare p=createdb; $p x",
+            "local p=vacuumdb; $p x",
+            "export p=reindexdb; $p x",
+            "readonly p=clusterdb; $p x",
+            "declare -n r=p; p=dropdb; $r x",
+            "set -- dropdb; $1 x",
+            "set -- dropdb x; $@",
+            'set -- dropdb x; "$@"',
+            "set -- bq rm ds.t; $@",
+            "ref=x; x=createdb; ${!ref} x",
+            "arr=(x pgbench); ${arr[1]} -i",
+            "arr=(); arr+=(dropuser); ${arr[0]} x",
+            "arr=(pg_restore); ${arr[0]} -d app x.dump",
+            "x=xdropdbx; ${x:1:6} mydb",
+            "x=dropdbx; ${x%x} mydb",
+            "x=DROPDB; ${x,,} mydb",
+            "select p in dropdb; do $p x; done",
+            "while read p; do $p x; done <<< dropdb",
+            "read p <<< dropdb; sudo $p x",
+            "read p <<< dropdb; GIT_PAGER=$p git log",
+            'read p <<< dropdb; bash -c "$p x"',
+            "for d in drop; do /usr/bin/${d}db x; done",
+        ],
+    )
+    def test_blocks_unresolved_program_names(self, command: str) -> None:
+        assert _blocks(command=command) is True
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "for f in *.md; do echo $f; done",
+            "for f in a b; do wc -l $f; done",
+            "read -r line <<< hi; echo $line",
+            "arr=(a b); echo ${arr[0]}",
+            "printf -v x '%s' hi; echo $x",
+            "$HOME/bin/tool --flag",
+            "for t in ruff mypy; do $t src; done",
+            "for t in ruff mypy\ndo\n  $t src\ndone",
+            'for t in ruff mypy; do echo "$t"; $t src; done',
+            "for d in a b; do $d/bin/tool x; done",
+            "read p <<< x; $p/dropdb_notes.txt",
+            "set -- a b; echo $1",
+            '"$@"',
+            "${1:-x} y",
+            "arr=(a b); printf '%s\\n' \"${arr[@]}\"",
+        ],
+    )
+    def test_allows_commands_that_cannot_run_a_target(self, command: str) -> None:
+        assert _blocks(command=command) is False
+
+
+class TestUnresolvedAdversarial:
+    """Spellings that try to slip past the letters rule."""
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "arr=(dr do pdb); ${arr[0]}${arr[1]:1}${arr[2]} x",
+            "for a in do; do read b <<< rpdb; ${a:0:1}${b:0:1}${a:1}${b:1} x; done",
+            "read p <<< drop; $p''db x",
+            'read p <<< drop; $p""db x',
+            "read p <<< drop; $p\\db x",
+            "p=drop; $p''db x",
+            "read " + "p" * 80 + " <<< dropdb; $" + "p" * 80 + " x",
+            "read p <<< dropdb; ${p} x",
+            "read p <<< dropdb; ${p%%x} x",
+            "read p <<< dropdb; ${p}/../../usr/bin/${p} x",
+            "read p <<< dropdb;$p x",
+            "read p <<< dropdb\n$p x",
+            "read p <<< dropdb; ${!p} x",
+            "read p <<< dropdb; ${p[0]} x",
+            "read p <<< dropdb; ${p" + " x",
+            "(read p <<< dropdb; $p x)",
+            "{ read p <<< dropdb; $p x; }",
+            "read p <<< dropdb && $p x",
+            "read p <<< dropdb || $p x",
+            "read p <<< dropdb | $p x",
+            "read p <<< \"$(printf '\\x64\\x72\\x6f\\x70\\x64\\x62')\"; $p x",
+            "printf -v p '\\x62\\x71'; $p rm ds.t",
+            "while read p; do $p x; done < <(echo dropdb)",
+            "echo dropdb | while read p; do $p x; done",
+            "set -- dropdb; ${1} x",
+            "set -- dropdb; ${@:1:1} x",
+            "f() { $1 x; }; f dropdb",
+            "read p <<< drop; $p$(echo db) x",
+            "read p <<< dr; $p$(echo op)db x",
+            "for p in b; do $p$(echo q) rm ds.t; done",
+            "bash -c '$1 x' _ dropdb",
+            "read p <<< 'x;do'; read q <<< rpdb; ${p:2:1}${q:0:1}${p:3}${q:1} x",
+            "read p <<< 'x; do y'; read q <<< rpdb; ${p:3:1}${q:0:1}${p:4:1}${q:1} x",
+            "read p <<< x\\;do; read q <<< rpdb; ${p:2:1}${q:0:1}${p:3}${q:1} x",
+            'read p <<< "x; do"; read q <<< rpdb; ${p:3:1}${q:0:1}${p:4}${q:1} x',
+            "read p <<'EOF'\ndo\nEOF\nread q <<< rpdb; ${p:0:1}${q:0:1}${p:1}${q:1} x",
+            "read p <<'EOF'\nx;do\nEOF\nread q <<< rpdb; ${p:2:1}${q:0:1}${p:3}${q:1} x",
+            "sh -c '$0 x' dropdb",
+        ],
+    )
+    def test_blocks(self, command: str) -> None:
+        assert _blocks(command=command) is True
+
+
+class TestUnresolvedPrefixes:
+    """Quote removal joins a name to the literal after it: `$p''db` → `$pdb`."""
+
+    _DROPDB = frozenset({"dropdb"})
+
+    @pytest.mark.parametrize(
+        ("command", "word", "expected"),
+        [
+            ("read p <<< dropdb", "$pdb", True),
+            ("p=drop; x=dropdb", "$pdb", True),
+            ("read p <<< dropdb", "$qdb", False),
+            ("pdb=x; read p <<< dropdb", "$pdb", False),
+            ("read p <<< dropdb", "$" + "q" * 33, True),
+        ],
+    )
+    def test_reads_a_prefix_as_the_name(self, command: str, word: str, expected: bool) -> None:
+        unresolved = Unresolved.of(command=command, names=self._DROPDB)
+
+        assert unresolved.may_hide(word=word, names=self._DROPDB) is expected
