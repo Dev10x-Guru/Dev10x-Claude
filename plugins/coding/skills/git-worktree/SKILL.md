@@ -232,6 +232,10 @@ ${CLAUDE_PLUGIN_ROOT}/skills/git-worktree/scripts/create-worktree.sh \
 
 The `post-checkout` hook fires automatically after the worktree is
 created, on either path.
+If the hook changed tracked files, the script restores them from the
+new branch and the result carries `restored_tracked_files` and
+`stale_post_checkout_hook` (GH-2032): tell the user that hook predates
+GH-1299 and should be refreshed from **Hook Templates** below.
 
 ### Step B4: Install SessionEnd Cleanup Hook
 
