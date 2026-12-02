@@ -59,6 +59,14 @@ if [ "$1" = "0000000000000000000000000000000000000000" ]; then
 fi
 """
 
+BRANCH_SWITCHING_HOOK = """#!/bin/sh
+if [ "$1" = "0000000000000000000000000000000000000000" ]; then
+    mkdir -p .claude/rules
+    cp "{origin}/.claude/rules/INDEX.md" .claude/rules/INDEX.md
+    git checkout -q -b hijacked
+fi
+"""
+
 CLEAN_HOOK = """#!/bin/sh
 if [ "$1" = "0000000000000000000000000000000000000000" ]; then
     mkdir -p .claude
@@ -180,6 +188,88 @@ class TestStaleHookDamage:
             "restored_tracked_files": ".claude/rules/INDEX.md",
             "stale_post_checkout_hook": str(origin / ".git" / "hooks" / "post-checkout"),
         }
+
+
+WIP = "uncommitted work in another checkout\n"
+RELATIVE_WORKTREE = "rel-wt"
+
+
+@pytest.fixture
+def dirty_caller(tmp_path: Path) -> Path:
+    """A different checkout, with uncommitted work, that runs the script.
+
+    It holds a ``rel-wt`` directory, so a relative worktree path resolved
+    against this CWD instead of REPO_ROOT would land inside this repo.
+    """
+    root = tmp_path / "caller"
+    (root / RELATIVE_WORKTREE).mkdir(parents=True)
+    _git("init", "-q", "-b", "main", cwd=root)
+    _git("config", "user.email", "t@example.com", cwd=root)
+    _git("config", "user.name", "Test", cwd=root)
+    _git("config", "commit.gpgsign", "false", cwd=root)
+    (root / RELATIVE_WORKTREE / "work.txt").write_text("committed\n")
+    _git("add", "-A", cwd=root)
+    _git("commit", "-q", "-m", "caller", cwd=root)
+    (root / RELATIVE_WORKTREE / "work.txt").write_text(WIP)
+    return root
+
+
+class TestRelativePathWithRepoRoot:
+    @pytest.fixture
+    def created(self, origin: Path, dirty_caller: Path) -> subprocess.CompletedProcess[str]:
+        _install_hook(origin=origin, body=STALE_COPY_HOOK)
+        return subprocess.run(
+            [str(SCRIPT), RELATIVE_WORKTREE, "dev/TICKET-1/slug", "newer", str(origin)],
+            cwd=dirty_caller,
+            capture_output=True,
+            text=True,
+            timeout=_TIMEOUT_SECONDS,
+        )
+
+    def test_script_succeeds(self, created: subprocess.CompletedProcess[str]) -> None:
+        assert created.returncode == 0, created.stderr
+
+    def test_callers_uncommitted_work_survives(
+        self, dirty_caller: Path, created: subprocess.CompletedProcess[str]
+    ) -> None:
+        assert (dirty_caller / RELATIVE_WORKTREE / "work.txt").read_text() == WIP
+
+    def test_worktree_under_repo_root_is_restored(
+        self, origin: Path, created: subprocess.CompletedProcess[str]
+    ) -> None:
+        index = origin / RELATIVE_WORKTREE / ".claude" / "rules" / "INDEX.md"
+
+        assert index.read_text() == CURRENT_INDEX
+
+
+class TestBranchMismatch:
+    @pytest.fixture
+    def created(
+        self, origin: Path, tmp_path: Path
+    ) -> tuple[Path, subprocess.CompletedProcess[str]]:
+        _install_hook(origin=origin, body=BRANCH_SWITCHING_HOOK)
+        worktree = tmp_path / ".worktrees" / "proj-1"
+        return worktree, _create(origin=origin, worktree=worktree)
+
+    def test_script_succeeds(self, created: tuple[Path, subprocess.CompletedProcess[str]]) -> None:
+        assert created[1].returncode == 0, created[1].stderr
+
+    def test_nothing_is_restored(
+        self, created: tuple[Path, subprocess.CompletedProcess[str]]
+    ) -> None:
+        worktree, _ = created
+
+        assert (worktree / ".claude" / "rules" / "INDEX.md").read_text() == STALE_INDEX
+
+    def test_payload_reports_no_restore(
+        self, created: tuple[Path, subprocess.CompletedProcess[str]]
+    ) -> None:
+        assert "restored_tracked_files" not in parse_key_value_output(created[1].stdout)
+
+    def test_warning_says_the_check_was_skipped(
+        self, created: tuple[Path, subprocess.CompletedProcess[str]]
+    ) -> None:
+        assert "skipped the tracked-file check" in created[1].stderr
 
 
 class TestCleanHook:

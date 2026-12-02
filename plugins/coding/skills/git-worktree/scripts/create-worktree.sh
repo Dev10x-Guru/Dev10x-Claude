@@ -35,11 +35,32 @@ fi
 # post-checkout hook installed from a pre-GH-1299 template copies the main
 # checkout's .claude/ over them, rolling tracked rules back whenever that
 # checkout lags the new branch. Undo it and name the hook to refresh.
-CHANGED=$(git -C "$WORKTREE_PATH" diff HEAD --name-only)
+#
+# The restore discards changes, so it runs only on a tree proven to be the
+# one just created. `worktree add` resolved a relative path against
+# REPO_ROOT, not against this script's CWD, which may be another checkout.
+case "$WORKTREE_PATH" in
+    /*) TARGET="$WORKTREE_PATH" ;;
+    *) TARGET="${REPO_ROOT:-.}/$WORKTREE_PATH" ;;
+esac
+TARGET=$(cd "$TARGET" 2>/dev/null && pwd -P) || TARGET=""
+TOPLEVEL=""
+CURRENT=""
+if [ -n "$TARGET" ]; then
+    TOPLEVEL=$(git -C "$TARGET" rev-parse --show-toplevel 2>/dev/null) || TOPLEVEL=""
+    CURRENT=$(git -C "$TARGET" rev-parse --abbrev-ref HEAD 2>/dev/null) || CURRENT=""
+fi
+if [ -z "$TARGET" ] || [ "$TOPLEVEL" != "$TARGET" ] || [ "$CURRENT" != "$BRANCH_NAME" ]; then
+    echo "warning: could not confirm $WORKTREE_PATH is the new worktree on" \
+        "$BRANCH_NAME; skipped the tracked-file check (GH-2032)." >&2
+    exit 0
+fi
+
+CHANGED=$(git -C "$TARGET" diff HEAD --name-only)
 if [ -n "$CHANGED" ]; then
-    HOOK=$(git -C "$WORKTREE_PATH" rev-parse --path-format=absolute \
+    HOOK=$(git -C "$TARGET" rev-parse --path-format=absolute \
         --git-path hooks/post-checkout)
-    git -C "$WORKTREE_PATH" checkout HEAD -- :/
+    git -C "$TARGET" checkout HEAD -- :/
     echo "restored_tracked_files=$(printf '%s' "$CHANGED" | paste -sd, -)"
     echo "stale_post_checkout_hook=$HOOK"
     {
