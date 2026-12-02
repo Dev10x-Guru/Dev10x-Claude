@@ -84,35 +84,52 @@ class Hit(NamedTuple):
 
 
 _LINE_REST = r"[^\n]*"
+_STARRED_CLASS = re.compile(r"\[[^\]]+\]\*")
 
 
 @dataclass(frozen=True)
 class LeadThenTail:
-    """Search ``lead`` immediately followed by ``tail``, in linear time.
+    """Search ``lead`` + ``run`` + ``rest`` as one regex would, in linear time.
 
-    Equivalent to searching the single regex ``lead`` + ``tail``, but the
-    regex engine restarts at every lead, and when ``tail`` opens with a
-    run such as ``.*`` each restart rescans the run: quadratic on a line
-    holding thousands of leads. Here a tail is tried once per stretch of
-    ``reach``: when it fails after one lead, a later lead ending inside
-    the same stretch only narrows the text it may cover, so it fails too.
-    That holds for leads whose earliest match ends earliest, which every
-    lead below is: a fixed word, or words joined by whitespace.
+    ``run`` must be a starred character class, such as ``[^\\n]*``. The
+    regex engine restarts at every lead and rescans the run each time:
+    quadratic on a line holding thousands of leads. Here a lead is tried
+    at every start, as the engine does, but once the tail failed after a
+    lead ending at ``e``, a later lead ending inside the run from ``e``
+    is skipped: ``run`` could have stretched from ``e`` over whatever the
+    later lead's tail matches, so that tail fails as well. Building the
+    tail from ``run`` here, rather than taking it whole, is what keeps
+    that argument true for every instance.
     """
 
-    lead: re.Pattern[str]
-    tail: re.Pattern[str]
-    reach: re.Pattern[str]
+    lead: str
+    run: str
+    rest: str
+    _lead: re.Pattern[str] = field(init=False, repr=False, compare=False)
+    _tail: re.Pattern[str] = field(init=False, repr=False, compare=False)
+    _run: re.Pattern[str] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if not _STARRED_CLASS.fullmatch(self.run):
+            raise ValueError(f"run must be a starred character class, got {self.run!r}")
+        # A lookahead lead lets matches overlap: a lead's trailing
+        # whitespace may be the very character the next lead starts on.
+        object.__setattr__(self, "_lead", _flagged(f"(?=({self.lead}))"))
+        object.__setattr__(self, "_tail", _flagged(f"{self.run}(?:{self.rest})"))
+        object.__setattr__(self, "_run", _flagged(self.run))
 
     def find(self, *, command: str) -> Hit | None:
-        exhausted_to = -1
-        for lead in self.lead.finditer(command):
-            if lead.end() <= exhausted_to:
+        failed_from, exhausted_to = 0, -1
+        for lead in self._lead.finditer(command):
+            start, end = lead.span(1)
+            if failed_from <= end <= exhausted_to:
                 continue
-            tail = self.tail.match(command, lead.end())
+            tail = self._tail.match(command, end)
             if tail is not None:
-                return Hit(start=lead.start(), text=command[lead.start() : tail.end()])
-            exhausted_to = _match_end(pattern=self.reach, command=command, pos=lead.end())
+                return Hit(start=start, text=command[start : tail.end()])
+            failed_from = end
+            # A starred class matches at every position, so this never ends early.
+            exhausted_to = next(self._run.finditer(command, end)).end()
         return None
 
 
@@ -129,11 +146,6 @@ class FirstOf:
 
 
 Search = re.Pattern[str] | LeadThenTail | FirstOf
-
-
-def _match_end(*, pattern: re.Pattern[str], command: str, pos: int) -> int:
-    match = pattern.match(command, pos)
-    return pos if match is None else match.end()
 
 
 def find_hit(search: Search, *, command: str) -> Hit | None:
@@ -170,11 +182,7 @@ def _compile(label: SensitivityLabel, pattern: str, description: str) -> Sensiti
 
 def _on_one_line(*, lead: str, tail: str) -> LeadThenTail:
     """``lead.*tail`` — ``tail`` later on the line where ``lead`` ends."""
-    return LeadThenTail(
-        lead=_flagged(lead),
-        tail=_flagged(_LINE_REST + f"(?:{tail})"),
-        reach=_flagged(_LINE_REST),
-    )
+    return LeadThenTail(lead=lead, run=_LINE_REST, rest=tail)
 
 
 # ---------------------------------------------------------------------------
@@ -351,11 +359,9 @@ _DEFAULT_PATTERNS: list[SensitivityPattern] = [
             searches=(
                 _flagged(r"(?:://|@)prod(?:uction)?[-.]"),
                 LeadThenTail(
-                    lead=_flagged(r"\bprod(?:uction)?[-.]"),
-                    tail=_flagged(
-                        r"[a-z0-9.-]*\.(?:internal|local|amazonaws\.com|com|net|org|io|cloud|aws)\b"
-                    ),
-                    reach=_flagged(r"[a-z0-9.-]*"),
+                    lead=r"\bprod(?:uction)?[-.]",
+                    run=r"[a-z0-9.-]*",
+                    rest=r"\.(?:internal|local|amazonaws\.com|com|net|org|io|cloud|aws)\b",
                 ),
             )
         ),
