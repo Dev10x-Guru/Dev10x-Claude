@@ -1463,16 +1463,57 @@ def command_position_re(*, program: str, word_end: bool = True) -> re.Pattern[st
 
 
 # Words after which the next word is still in command position. `time`
-# takes options, so it is read as a runner instead. `{` is an operator in
-# the scan, so `xargs -I{} psql` puts `}` in command position.
+# takes options, so it is read as a runner instead.
 _FALLBACK_KEYWORDS = frozenset(
     {"if", "then", "else", "elif", "do", "while", "until", "!", "coproc", "}"}
 )
-# Runners whose later words may be the program they run, and find's
-# options that run the words after them.
-_FALLBACK_RUNNERS = frozenset(_COMMAND_WRAPPERS) | {"watch", "eval", "flock", "builtin", "ssh"}
+# Runners whose later words may be the program they run: wrappers,
+# shells, user switchers and launchers. find's -exec options run the
+# words after them too.
+_FALLBACK_RUNNERS = frozenset(_COMMAND_WRAPPERS) | {
+    "watch",
+    "eval",
+    "flock",
+    "builtin",
+    "ssh",
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ksh",
+    "mksh",
+    "fish",
+    "xonsh",
+    "busybox",
+    "su",
+    "runuser",
+    "doas",
+    "pkexec",
+    "parallel",
+    "sshpass",
+    "at",
+    "batch",
+    "script",
+    "expect",
+    "socat",
+    "nc",
+    "ncat",
+}
+# Container CLIs run the words after one of these verbs.
+_FALLBACK_VERB_RUNNERS = frozenset(
+    {"docker", "podman", "kubectl", "lxc", "incus", "crictl", "nerdctl", "oc", "docker-compose"}
+)
+_FALLBACK_RUNNER_VERBS = frozenset({"exec", "run", "debug"})
 _FALLBACK_EXEC_OPTIONS = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
-_FALLBACK_TOKEN_RE = re.compile(r"[|;&(){\n]|[^\s|;&(){]+")
+# A word runs on across `$(…)` and a backquoted span (`p$()sql`), and a
+# `{` opens a group only as a word of its own (`{psql,-d,x}` is a word).
+# A span that does not close stops at the next paren or line end, so no
+# character is read by more than two attempts.
+_FALLBACK_TOKEN_RE = re.compile(r"[|;&()\n]|\{(?=\s|$)|(?:\$\([^()\n]*\)|`[^`\n]*`|[^\s|;&()])+")
+# A program word the caller must read by decoding or by its letters:
+# escapes, substitutions and brace lists (GH-2010).
+_FALLBACK_SHAPE_RE = re.compile(r"\\|\$\(|`|\{|\.\.")
+SHAPED_CALL = "?"
 _FALLBACK_ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=")
 _FALLBACK_REDIRECT_RE = re.compile(r"\d*[<>]")
 _FALLBACK_BARE_REDIRECT_RE = re.compile(r"\d*[<>]+[&|]?")
@@ -1485,13 +1526,15 @@ class FallbackCall:
     """A program word :func:`fallback_calls` found, and the words after it.
 
     ``args`` holds at most :data:`FALLBACK_MAX_ARGS` words. ``truncated``
-    says the simple command went on past them.
+    says the simple command went on past them. ``word`` is the program
+    word as written; a :data:`SHAPED_CALL` is left to the caller to read.
     """
 
     name: str
     end: int
     args: tuple[str, ...]
     truncated: bool
+    word: str = ""
 
 
 def _fallback_bare(*, word: str) -> str:
@@ -1502,15 +1545,38 @@ def _fallback_bare(*, word: str) -> str:
     return word.replace("'", "").replace('"', "").replace("\\", "")
 
 
+def _toggles_quote(*, word: str, quote: str) -> bool:
+    """Whether ``word`` opens or closes ``quote``. ``\\"`` is an escaped
+    double quote; inside single quotes a backslash is literal."""
+    count = word.count(quote)
+    if quote == '"':
+        count -= word.count('\\"')
+    return count % 2 == 1
+
+
 @dataclass
 class _OpenCall:
     name: str
     end: int
     args: list[str]
+    word: str
+
+    def closed(self, *, truncated: bool) -> FallbackCall:
+        return FallbackCall(
+            name=self.name,
+            end=self.end,
+            args=tuple(self.args),
+            truncated=truncated,
+            word=self.word,
+        )
 
 
 def fallback_calls(
-    *, text: str, names: frozenset[str], computed: bool = False
+    *,
+    text: str,
+    names: frozenset[str],
+    computed: bool = False,
+    shaped: bool = False,
 ) -> list[FallbackCall]:
     """Every word of ``text`` in ``names`` that may run as a program.
 
@@ -1519,9 +1585,12 @@ def fallback_calls(
     :func:`command_position_re`. A word counts in command position, which
     survives shell keywords (``then``, ``do``, ``!``), env assignments
     and redirects, or anywhere after a runner (``watch``, ``eval``,
-    ``flock``, a wrapper) or find's ``-exec`` in the same simple command.
-    Quotes around a word and its directory are ignored. ``computed`` also
-    counts a word that opens on ``$`` or a backtick, reported as ``$``.
+    ``flock``, a wrapper, a shell, ``su``, ``docker exec``) or find's
+    ``-exec`` in the same simple command. Quotes around a word and its
+    directory are ignored. ``computed`` also counts a word that opens on
+    ``$`` or a backtick, reported as ``$``. ``shaped`` also counts a word
+    holding an escape, a substitution or a brace list, reported as
+    :data:`SHAPED_CALL` for the caller to decode or read by its letters.
 
     One pass over the tokens, and each call copies at most
     :data:`FALLBACK_MAX_ARGS` words, so the work is linear in ``text``.
@@ -1530,27 +1599,21 @@ def fallback_calls(
     open_calls: list[_OpenCall] = []
     at_command = True
     in_runner = False
+    awaits_verb = False
     skip_next = False
     open_quote = ""
     for match in _FALLBACK_TOKEN_RE.finditer(text):
         word = match.group()
         if len(word) == 1 and word in "|;&(){\n":
-            calls.extend(
-                FallbackCall(name=call.name, end=call.end, args=tuple(call.args), truncated=False)
-                for call in open_calls
-            )
+            calls.extend(call.closed(truncated=False) for call in open_calls)
             open_calls = []
             # An open quote survives: `FOO='a;b' psql` still runs psql.
-            at_command, in_runner, skip_next = True, False, False
+            at_command, in_runner, awaits_verb, skip_next = True, False, False, False
             continue
         still_open: list[_OpenCall] = []
         for call in open_calls:
             if len(call.args) == FALLBACK_MAX_ARGS:
-                calls.append(
-                    FallbackCall(
-                        name=call.name, end=call.end, args=tuple(call.args), truncated=True
-                    )
-                )
+                calls.append(call.closed(truncated=True))
                 continue
             call.args.append(word)
             still_open.append(call)
@@ -1560,39 +1623,61 @@ def fallback_calls(
             continue
         if open_quote:
             # The rest of an assigned value with a blank: `FOO='a b' psql`.
-            if word.count(open_quote) % 2:
+            if _toggles_quote(word=word, quote=open_quote):
                 open_quote = ""
             continue
         bare = _fallback_bare(word=word)
         # A redirect may be glued to the program: `psql<<EOF`.
         name = _FALLBACK_REDIRECT_CHAR_RE.split(bare, maxsplit=1)[0].rsplit("/", 1)[-1]
         if at_command or in_runner:
-            if name in names:
-                open_calls.append(_OpenCall(name=name, end=match.end(), args=[]))
-                at_command = False
-                continue
-            if computed and bare[:1] in ("$", "`"):
-                open_calls.append(_OpenCall(name="$", end=match.end(), args=[]))
+            call_name = _fallback_call_name(
+                word=word, bare=bare, name=name, names=names, computed=computed, shaped=shaped
+            )
+            if call_name:
+                open_calls.append(_OpenCall(name=call_name, end=match.end(), args=[], word=word))
                 at_command = False
                 continue
         if not at_command:
-            in_runner = in_runner or bare in _FALLBACK_EXEC_OPTIONS
+            in_runner = (
+                in_runner
+                or bare in _FALLBACK_EXEC_OPTIONS
+                or (awaits_verb and bare in _FALLBACK_RUNNER_VERBS)
+            )
             continue
         if bare in _FALLBACK_KEYWORDS:
             continue
         if _FALLBACK_ASSIGNMENT_RE.match(bare):
-            open_quote = next((quote for quote in "'\"" if word.count(quote) % 2), "")
+            open_quote = next(
+                (quote for quote in "'\"" if _toggles_quote(word=word, quote=quote)), ""
+            )
             continue
         if _FALLBACK_REDIRECT_RE.match(bare):
             skip_next = bool(_FALLBACK_BARE_REDIRECT_RE.fullmatch(bare))
             continue
         at_command = False
         in_runner = name in _FALLBACK_RUNNERS
-    calls.extend(
-        FallbackCall(name=call.name, end=call.end, args=tuple(call.args), truncated=False)
-        for call in open_calls
-    )
+        awaits_verb = name in _FALLBACK_VERB_RUNNERS
+    calls.extend(call.closed(truncated=False) for call in open_calls)
     return calls
+
+
+def _fallback_call_name(
+    *,
+    word: str,
+    bare: str,
+    name: str,
+    names: frozenset[str],
+    computed: bool,
+    shaped: bool,
+) -> str | None:
+    """The name a program-position word is reported under, if any."""
+    if name in names:
+        return name
+    if computed and bare[:1] in ("$", "`"):
+        return "$"
+    if shaped and _FALLBACK_SHAPE_RE.search(word):
+        return SHAPED_CALL
+    return None
 
 
 @dataclass(frozen=True)
