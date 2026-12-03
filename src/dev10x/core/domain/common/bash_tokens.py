@@ -1462,6 +1462,139 @@ def command_position_re(*, program: str, word_end: bool = True) -> re.Pattern[st
     )
 
 
+# Words after which the next word is still in command position. `time`
+# takes options, so it is read as a runner instead. `{` is an operator in
+# the scan, so `xargs -I{} psql` puts `}` in command position.
+_FALLBACK_KEYWORDS = frozenset(
+    {"if", "then", "else", "elif", "do", "while", "until", "!", "coproc", "}"}
+)
+# Runners whose later words may be the program they run, and find's
+# options that run the words after them.
+_FALLBACK_RUNNERS = frozenset(_COMMAND_WRAPPERS) | {"watch", "eval", "flock", "builtin", "ssh"}
+_FALLBACK_EXEC_OPTIONS = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
+_FALLBACK_TOKEN_RE = re.compile(r"[|;&(){\n]|[^\s|;&(){]+")
+_FALLBACK_ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=")
+_FALLBACK_REDIRECT_RE = re.compile(r"\d*[<>]")
+_FALLBACK_BARE_REDIRECT_RE = re.compile(r"\d*[<>]+[&|]?")
+_FALLBACK_REDIRECT_CHAR_RE = re.compile(r"[<>]")
+FALLBACK_MAX_ARGS = 32
+
+
+@dataclass(frozen=True)
+class FallbackCall:
+    """A program word :func:`fallback_calls` found, and the words after it.
+
+    ``args`` holds at most :data:`FALLBACK_MAX_ARGS` words. ``truncated``
+    says the simple command went on past them.
+    """
+
+    name: str
+    end: int
+    args: tuple[str, ...]
+    truncated: bool
+
+
+def _fallback_bare(*, word: str) -> str:
+    """``word`` without its quoting: ``ps''ql``, ``"psql"``, ``$'psql'``
+    and ``\\psql`` all run psql."""
+    if word[:2] in ("$'", '$"'):
+        word = word[1:]
+    return word.replace("'", "").replace('"', "").replace("\\", "")
+
+
+@dataclass
+class _OpenCall:
+    name: str
+    end: int
+    args: list[str]
+
+
+def fallback_calls(
+    *, text: str, names: frozenset[str], computed: bool = False
+) -> list[FallbackCall]:
+    """Every word of ``text`` in ``names`` that may run as a program.
+
+    The keyword and runner half of the fallback for
+    :class:`UntokenizableCommandError` (GH-2010 H-E), next to
+    :func:`command_position_re`. A word counts in command position, which
+    survives shell keywords (``then``, ``do``, ``!``), env assignments
+    and redirects, or anywhere after a runner (``watch``, ``eval``,
+    ``flock``, a wrapper) or find's ``-exec`` in the same simple command.
+    Quotes around a word and its directory are ignored. ``computed`` also
+    counts a word that opens on ``$`` or a backtick, reported as ``$``.
+
+    One pass over the tokens, and each call copies at most
+    :data:`FALLBACK_MAX_ARGS` words, so the work is linear in ``text``.
+    """
+    calls: list[FallbackCall] = []
+    open_calls: list[_OpenCall] = []
+    at_command = True
+    in_runner = False
+    skip_next = False
+    open_quote = ""
+    for match in _FALLBACK_TOKEN_RE.finditer(text):
+        word = match.group()
+        if len(word) == 1 and word in "|;&(){\n":
+            calls.extend(
+                FallbackCall(name=call.name, end=call.end, args=tuple(call.args), truncated=False)
+                for call in open_calls
+            )
+            open_calls = []
+            # An open quote survives: `FOO='a;b' psql` still runs psql.
+            at_command, in_runner, skip_next = True, False, False
+            continue
+        still_open: list[_OpenCall] = []
+        for call in open_calls:
+            if len(call.args) == FALLBACK_MAX_ARGS:
+                calls.append(
+                    FallbackCall(
+                        name=call.name, end=call.end, args=tuple(call.args), truncated=True
+                    )
+                )
+                continue
+            call.args.append(word)
+            still_open.append(call)
+        open_calls = still_open
+        if skip_next:
+            skip_next = False
+            continue
+        if open_quote:
+            # The rest of an assigned value with a blank: `FOO='a b' psql`.
+            if word.count(open_quote) % 2:
+                open_quote = ""
+            continue
+        bare = _fallback_bare(word=word)
+        # A redirect may be glued to the program: `psql<<EOF`.
+        name = _FALLBACK_REDIRECT_CHAR_RE.split(bare, maxsplit=1)[0].rsplit("/", 1)[-1]
+        if at_command or in_runner:
+            if name in names:
+                open_calls.append(_OpenCall(name=name, end=match.end(), args=[]))
+                at_command = False
+                continue
+            if computed and bare[:1] in ("$", "`"):
+                open_calls.append(_OpenCall(name="$", end=match.end(), args=[]))
+                at_command = False
+                continue
+        if not at_command:
+            in_runner = in_runner or bare in _FALLBACK_EXEC_OPTIONS
+            continue
+        if bare in _FALLBACK_KEYWORDS:
+            continue
+        if _FALLBACK_ASSIGNMENT_RE.match(bare):
+            open_quote = next((quote for quote in "'\"" if word.count(quote) % 2), "")
+            continue
+        if _FALLBACK_REDIRECT_RE.match(bare):
+            skip_next = bool(_FALLBACK_BARE_REDIRECT_RE.fullmatch(bare))
+            continue
+        at_command = False
+        in_runner = name in _FALLBACK_RUNNERS
+    calls.extend(
+        FallbackCall(name=call.name, end=call.end, args=tuple(call.args), truncated=False)
+        for call in open_calls
+    )
+    return calls
+
+
 @dataclass(frozen=True)
 class NestedCommand:
     """A command a runner executes, and whether it runs on another host.
