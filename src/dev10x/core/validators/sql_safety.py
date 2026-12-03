@@ -28,11 +28,13 @@ from dev10x.core.db_script import db_script
 from dev10x.core.domain import HookInput, HookResult
 from dev10x.core.domain.common.bash_tokens import (
     ANY_CASE_ENV_VAR_RE,
+    SHAPED_CALL,
     STDIN_READER_NAMES,
     SUBSTITUTION_WORD,
     CommandSegment,
     CommandTooComplexError,
     ExpansionBudget,
+    FallbackCall,
     ProgramProbe,
     UntokenizableCommandError,
     command_position_re,
@@ -369,6 +371,24 @@ def _runs_substitution(*, command: str) -> bool:
 _PSQL_LETTERS = frozenset("psql")
 _PSQL_NAMES = frozenset({"psql"})
 
+
+def _fallback_hits(*, text: str, names: frozenset[str]) -> Iterator[tuple[str, FallbackCall]]:
+    """Each target an untokenizable ``text`` may run at a keyword or runner
+    position (GH-2010 H-E), with its call.
+
+    A word holding an escape, a substitution or a brace list
+    (``$'\\x70sql'``, ``p$()sql``, ``{psql,-d,x}``) counts when its decoded
+    letters spell the target, as a computed name does.
+    """
+    for call in fallback_calls(text=text, names=names, shaped=True):
+        if call.name != SHAPED_CALL:
+            yield call.name, call
+            continue
+        decoded = without_shell_quoting(text=decoded_escapes(text=call.word))
+        for name in sorted(names_spelled_by(text=decoded, names=names)):
+            yield name, call
+
+
 _PSQL_PROBE = ProgramProbe.for_program(program="psql")
 # screen and tmux type keystrokes that may spell psql with no `psql` in
 # the raw text: `tmux send-keys -H 70 73 71 6c 0a`, `stuff '\160sql'`.
@@ -499,7 +519,42 @@ def _program_readings(*, parts: list[str]) -> list[list[str]]:
     kept = _without_unskipped_assignments(parts=parts)
     if len(kept) != len(parts):
         readings.append(strip_command_wrappers(parts=kept))
-    return readings
+    return [*readings, *(launched for words in readings for launched in _launched(words=words))]
+
+
+# Launchers the shared walk does not unwrap, whose later words may be the
+# program they start: `runuser -u app -- psql`, `sshpass -p x dropdb`,
+# `nc -e psql h 1`, `socat - EXEC:psql` (GH-2010). docker-compose runs
+# one only behind its exec/run verb.
+_LAUNCHERS = frozenset(
+    {"runuser", "sshpass", "at", "batch", "expect", "nc", "ncat", "socat", "script"}
+)
+_VERB_LAUNCHERS = frozenset({"docker-compose"})
+_LAUNCHER_VERBS = frozenset({"exec", "run"})
+# Each reading copies the rest of the argv, so more targets than this
+# behind one launcher are refused rather than read.
+_MAX_LAUNCHED = 8
+
+
+def _launched(*, words: list[str]) -> list[list[str]]:
+    """The argv a launcher may start from each target word after it."""
+    if not words:
+        return []
+    launcher = Path(words[0]).name
+    verb_seen = launcher in _LAUNCHERS
+    if not verb_seen and launcher not in _VERB_LAUNCHERS:
+        return []
+    launched: list[list[str]] = []
+    for index, word in enumerate(words[1:], start=1):
+        verb_seen = verb_seen or word in _LAUNCHER_VERBS
+        # `EXEC:dropdb x` names its program after the last colon.
+        pieces = word.rpartition(":")[2].split()
+        if not verb_seen or not pieces or Path(pieces[0]).name not in _LAUNCH_TARGETS:
+            continue
+        if len(launched) == _MAX_LAUNCHED:
+            raise _TooComplexError("too many programs behind one launcher")
+        launched.append([*pieces, *words[index + 1 :]])
+    return launched
 
 
 def _assignment_variants(*, segments: Iterable[CommandSegment]) -> list[CommandSegment]:
@@ -1482,6 +1537,7 @@ def _unreadable_bq_unit_verdict(*, unit: str) -> HookResult | None:
     if (
         _COMPUTED_POSITION_RE.search(unit)
         or any(call.name == "$" for call in calls)
+        or any(call.name == SHAPED_CALL for _, call in _fallback_hits(text=unit, names=_BQ_NAMES))
         or shaped_word_in(command=unit, names=_BQ_NAMES)
     ):
         return HookResult(message=_bq_write_message(detail=BQ_SHAPED_PROGRAM_DETAIL))
@@ -1508,6 +1564,8 @@ _PG_WRITE_BINARIES = frozenset(
 )
 _PG_RESTORE = "pg_restore"
 _PG_BINARIES = _PG_WRITE_BINARIES | {_PG_RESTORE}
+# What a launcher's later word may start (GH-2010), read by `_launched`.
+_LAUNCH_TARGETS = _PSQL_NAMES | _BQ_NAMES | _PG_BINARIES
 _PG_BINARY_PROBE = ProgramProbe.for_program(program="|".join(sorted(_PG_BINARIES)))
 
 # Fail-closed fallback when a unit cannot be tokenized: a write binary in
@@ -1641,11 +1699,11 @@ def _pg_fallback_writes(*, text: str) -> Iterator[str]:
     """Write binaries an untokenizable ``text`` runs at a keyword or runner
     position (GH-2010 H-E). pg_restore counts with ``-d``, or when its words
     run past what the scan copies."""
-    for call in fallback_calls(text=text, names=_PG_BINARIES):
-        if call.name != _PG_RESTORE or call.truncated:
-            yield call.name
+    for name, call in _fallback_hits(text=text, names=_PG_BINARIES):
+        if name != _PG_RESTORE or call.truncated:
+            yield name
         elif _pg_restore_targets_database([arg.strip("'\"") for arg in call.args]):
-            yield call.name
+            yield name
 
 
 def _pg_write_binaries_in(*, unit: str, budget: _WalkBudget) -> Iterator[str]:
@@ -1829,12 +1887,24 @@ def _computed_target_in(*, unit: str, names: _ComputedNames) -> str | None:
         segments = command_segments(command=masked.text)
     except UntokenizableCommandError:
         _cap_fallback(text=unit)
-        spelled = names_spelled_by(text=unit, names=_COMPUTED_TARGETS)
+        # `p=$'\x70sql'; then $p` spells psql only once its escapes decode.
+        spelled = names_spelled_by(text=unit + decoded_escapes(text=unit), names=_COMPUTED_TARGETS)
         if spelled and (
             _COMPUTED_POSITION_RE.search(unit)
             or fallback_calls(text=unit, names=frozenset(), computed=True)
         ):
             return min(spelled)
+        # `p$()sql`, `$'\x70sql'`, `{dropdb,x}` at a keyword or runner slot.
+        hit = next(
+            (
+                name
+                for name, call in _fallback_hits(text=unit, names=_COMPUTED_TARGETS)
+                if call.name == SHAPED_CALL
+            ),
+            None,
+        )
+        if hit:
+            return hit
         shaped = (
             name
             for name in sorted(_COMPUTED_TARGETS)
@@ -1898,8 +1968,8 @@ def _walk_verdict(*, command: str, word_rule: _WordRule, budget: _WalkBudget) ->
             return HookResult(message=DIRECT_PSQL_MSG)
         if unit.segments is None:
             _cap_fallback(text=unit.text)
-            if _PSQL_COMMAND_POSITION_RE.search(unit.text) or fallback_calls(
-                text=unit.text, names=_PSQL_NAMES
+            if _PSQL_COMMAND_POSITION_RE.search(unit.text) or any(
+                _fallback_hits(text=unit.text, names=_PSQL_NAMES)
             ):
                 return HookResult(message=DIRECT_PSQL_MSG)
             if _hides_a_program(text=unit.text):
@@ -2103,7 +2173,11 @@ class SqlSafetyValidator(ValidatorBase):
             try:
                 segments = command_segments(command=unit)
             except UntokenizableCommandError:
-                if shaped_word_in(command=unit, names=_BQ_NAMES):
+                _cap_fallback(text=unit)
+                if shaped_word_in(command=unit, names=_BQ_NAMES) or any(
+                    call.name == SHAPED_CALL
+                    for _, call in _fallback_hits(text=unit, names=_BQ_NAMES)
+                ):
                     return HookResult(message=_bq_write_message(detail=BQ_SHAPED_PROGRAM_DETAIL))
                 continue
             for segment in segments:

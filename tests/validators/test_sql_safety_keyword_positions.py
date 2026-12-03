@@ -6,7 +6,9 @@ from __future__ import annotations
 import pytest
 
 from dev10x.core.domain.common.bash_tokens import (
+    _FALLBACK_TOKEN_RE,
     FALLBACK_MAX_ARGS,
+    SHAPED_CALL,
     FallbackCall,
     fallback_calls,
 )
@@ -156,6 +158,138 @@ class TestAdversaries:
         assert _message(command=command) == TOO_COMPLEX_MSG
 
 
+_COMMENT_QUOTE = " # it's"
+
+
+class TestReviewRound1:
+    """Findings from the first security review of PR #2044."""
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "$'\\x70sql' -c 'DROP TABLE t'" + _COMMENT_QUOTE,
+            "$'\\160sql' -d prod" + _COMMENT_QUOTE,
+            "if x; then $'\\x64ropdb' prod; fi" + _COMMENT_QUOTE,
+            "p=$'\\x70sql'; if x; then $p -d prod; fi" + _COMMENT_QUOTE,
+            "$'\\x62q' rm ds.t" + _COMMENT_QUOTE,
+        ],
+    )
+    def test_decodes_ansi_c_escapes(self, command: str) -> None:
+        assert _blocks(command=command) is True
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "bash -c psql" + _COMMENT_QUOTE,
+            "sh -c 'psql -d prod'" + _COMMENT_QUOTE,
+            "runuser -u app -- psql" + _COMMENT_QUOTE,
+            "su app -c psql" + _COMMENT_QUOTE,
+            "doas -u app dropdb x" + _COMMENT_QUOTE,
+            "docker exec c dropdb x" + _COMMENT_QUOTE,
+            "docker compose exec db createdb x" + _COMMENT_QUOTE,
+            "docker-compose run db dropdb x" + _COMMENT_QUOTE,
+            "podman run img vacuumdb x" + _COMMENT_QUOTE,
+            "kubectl exec p -- dropdb x" + _COMMENT_QUOTE,
+            "kubectl -n ns debug p -- psql" + _COMMENT_QUOTE,
+            "oc exec p -- pg_restore -d x f.dump" + _COMMENT_QUOTE,
+            "parallel ::: psql" + _COMMENT_QUOTE,
+            "sshpass -p x psql" + _COMMENT_QUOTE,
+            "at now psql" + _COMMENT_QUOTE,
+            "batch psql" + _COMMENT_QUOTE,
+            "script -c psql" + _COMMENT_QUOTE,
+            "expect -c psql" + _COMMENT_QUOTE,
+            "nc -e psql h 1" + _COMMENT_QUOTE,
+            "socat - EXEC: psql" + _COMMENT_QUOTE,
+            "bash -c 'bq rm ds.t'" + _COMMENT_QUOTE,
+        ],
+    )
+    def test_reads_past_shells_and_launchers(self, command: str) -> None:
+        assert _blocks(command=command) is True
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "sshpass -p x dropdb prod",
+            "runuser -u app -- createdb x",
+            "nc -e vacuumdb h 1",
+            "socat - EXEC:dropdb",
+            "script -q -c pg_restore -d prod f.dump",
+            "sshpass -p pg_restore dropdb x",
+            "docker-compose exec db bq rm ds.t",
+            "sshpass -p x bq query 'DELETE FROM d.t WHERE true'",
+        ],
+    )
+    def test_a_tokenized_launcher_starts_its_target(self, command: str) -> None:
+        assert _blocks(command=command) is True
+
+    def test_too_many_targets_behind_one_launcher_is_too_complex(self) -> None:
+        command = "sshpass " + "psql " * 9
+
+        assert _message(command=command) == TOO_COMPLEX_MSG
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "p$()sql -c 'DROP TABLE t'" + _COMMENT_QUOTE,
+            "p$(:)sql -d prod" + _COMMENT_QUOTE,
+            "if x; then dro$()pdb prod; fi" + _COMMENT_QUOTE,
+            "p`:`sql -d prod" + _COMMENT_QUOTE,
+            "b$()q rm ds.t" + _COMMENT_QUOTE,
+        ],
+    )
+    def test_joins_a_word_across_a_substitution(self, command: str) -> None:
+        assert _blocks(command=command) is True
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "if x; then {psql,-d,prod}; fi" + _COMMENT_QUOTE,
+            "{dropdb,prod}" + _COMMENT_QUOTE,
+            "then /usr/bin/{psql,x} -d prod" + _COMMENT_QUOTE,
+            "watch {bq,rm,ds.t}" + _COMMENT_QUOTE,
+        ],
+    )
+    def test_reads_a_brace_list(self, command: str) -> None:
+        assert _blocks(command=command) is True
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            'FOO="x \\" y" psql -c x' + _COMMENT_QUOTE,
+            'if x; then FOO="a \\" b" dropdb x; fi' + _COMMENT_QUOTE,
+        ],
+    )
+    def test_an_escaped_quote_does_not_close_a_value(self, command: str) -> None:
+        assert _blocks(command=command) is True
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "$'\\x70sql' -d prod" + _UNCLOSED_DOUBLE,
+            "if x; then $'\\160sql' -d prod; fi" + _UNCLOSED_DOUBLE,
+            "watch $'\\x64ropdb' prod" + _UNCLOSED_DOUBLE,
+            "p$()sql -d prod" + _UNCLOSED_DOUBLE,
+            "if x; then dro$(:)pdb prod; fi" + _UNCLOSED_DOUBLE,
+            "eval p`:`sql -d prod" + _UNCLOSED_DOUBLE,
+            "if x; then {psql,-d,prod}; fi" + _UNCLOSED_DOUBLE,
+            "watch {dropdb,prod}" + _UNCLOSED_DOUBLE,
+            "if x; then {pg_restore,-d,prod,f.dump}; fi" + _UNCLOSED_DOUBLE,
+            "if x; then b$()q rm ds.t; fi" + _UNCLOSED_DOUBLE,
+            "watch {bq,rm,ds.t}" + _UNCLOSED_DOUBLE,
+            "sudo bash -c psql" + _UNCLOSED_DOUBLE,
+            "docker compose exec db dropdb x" + _UNCLOSED_DOUBLE,
+            "kubectl -n ns exec p -- bq rm ds.t" + _UNCLOSED_DOUBLE,
+            'FOO="x \\" y" psql -c x' + _UNCLOSED_SINGLE,
+        ],
+    )
+    def test_reads_shaped_words_in_an_unparseable_unit(self, command: str) -> None:
+        assert _blocks(command=command) is True
+
+    @pytest.mark.parametrize("command", ["`psql -d prod", "if x; then `dropdb prod; fi"])
+    def test_an_unclosed_backquote_still_blocks(self, command: str) -> None:
+        assert _blocks(command=command) is True
+
+
 class TestFriction:
     @pytest.mark.parametrize(
         "command",
@@ -169,6 +303,16 @@ class TestFriction:
             "if x; then bq show ds.t; fi" + _UNCLOSED_SINGLE,
             'git commit -m "do not drop the db',
             "for f in *.md; do echo $f; done" + _UNCLOSED_DOUBLE,
+            "docker ps | grep psql # it's",
+            "bash -c 'echo hi' # it's",
+            "echo {a,b} psql # it's",
+            "ls $(pwd) # it's",
+            "kubectl get pods # it's",
+            "docker exec db bq ls # it's",
+            "docker-compose logs db # it's",
+            "sshpass -p x ssh h ls",
+            "sshpass -p x bq ls",
+            "script -q out.log",
         ],
     )
     def test_allows(self, command: str) -> None:
@@ -218,8 +362,8 @@ class TestFallbackCalls:
         calls = fallback_calls(text="then psql -d prod; psql -l", names=_PSQL)
 
         assert calls == [
-            FallbackCall(name="psql", end=9, args=("-d", "prod"), truncated=False),
-            FallbackCall(name="psql", end=23, args=("-l",), truncated=False),
+            FallbackCall(name="psql", end=9, args=("-d", "prod"), truncated=False, word="psql"),
+            FallbackCall(name="psql", end=23, args=("-l",), truncated=False, word="psql"),
         ]
 
     def test_truncates_past_the_cap(self) -> None:
@@ -228,7 +372,13 @@ class TestFallbackCalls:
         calls = fallback_calls(text=text, names=_PSQL)
 
         assert calls == [
-            FallbackCall(name="psql", end=4, args=("a",) * FALLBACK_MAX_ARGS, truncated=True)
+            FallbackCall(
+                name="psql",
+                end=4,
+                args=("a",) * FALLBACK_MAX_ARGS,
+                truncated=True,
+                word="psql",
+            )
         ]
 
     @pytest.mark.parametrize("text", ["then $p x", "do `echo p` x", "watch '$p' x"])
@@ -239,6 +389,66 @@ class TestFallbackCalls:
 
     def test_ignores_a_computed_program_unless_asked(self) -> None:
         assert fallback_calls(text="then $p x", names=frozenset()) == []
+
+    @pytest.mark.parametrize(
+        ("text", "word"),
+        [
+            ("then $'\\x70sql' x", "$'\\x70sql'"),
+            ("p$()sql -c x", "p$()sql"),
+            ("p$( : )sql x", "p$( : )sql"),
+            ("p` : `sql x", "p` : `sql"),
+            ("then {psql,-d,x}", "{psql,-d,x}"),
+            ("{a..c} x", "{a..c}"),
+            ("`psql -d x", "`psql"),
+        ],
+    )
+    def test_reports_a_shaped_program_word_whole(self, text: str, word: str) -> None:
+        calls = fallback_calls(text=text, names=_PSQL, shaped=True)
+
+        assert [(call.name, call.word) for call in calls] == [(SHAPED_CALL, word)]
+
+    def test_ignores_a_shaped_program_unless_asked(self) -> None:
+        assert fallback_calls(text="p$()sql x", names=_PSQL) == []
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "docker logs psql",
+            "kubectl get pods psql",
+            "echo bash psql",
+        ],
+    )
+    def test_a_launcher_without_its_verb_runs_nothing(self, text: str) -> None:
+        assert fallback_calls(text=text, names=_PSQL) == []
+
+    @pytest.mark.parametrize(
+        ("text", "end"),
+        [
+            ("docker compose exec db psql", 27),
+            ("kubectl -n ns exec p -- psql", 28),
+            ('FOO="x \\" y" psql', 17),
+            ("coproc W { psql", 15),
+        ],
+    )
+    def test_finds_the_program_past_a_verb_or_quote(self, text: str, end: int) -> None:
+        assert [call.end for call in fallback_calls(text=text, names=_PSQL)] == [end]
+
+
+class TestTokenSpans:
+    """A span that does not close stops at the next paren, backquote or
+    line end, so no stretch of text is re-read by later attempts."""
+
+    @pytest.mark.parametrize(
+        ("text", "count"),
+        [
+            ("$(" * 200, 400),
+            ("p$(a " * 200, 600),
+            ("`" * 201, 1),
+            ("a`b\n" * 200, 400),
+        ],
+    )
+    def test_an_unclosed_span_splits_where_it_stops(self, text: str, count: int) -> None:
+        assert len(_FALLBACK_TOKEN_RE.findall(text)) == count
 
 
 class TestLinearWork:
