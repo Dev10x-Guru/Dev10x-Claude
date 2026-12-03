@@ -2267,6 +2267,7 @@ def _runner_bodies(*, unit: str, screen_budget: ExpansionBudget) -> list[NestedC
 # here-string, and the builtins that run a script file (GH-2005).
 _SHELLS = frozenset(
     {"sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "ash", "rbash", "mksh"}
+    | {"xonsh", "elvish", "nu", "pwsh", "rc", "es", "login", "sg", "newgrp"}
 )
 _SCRIPT_SOURCERS = frozenset({"source", "."})
 _BUSYBOX = "busybox"
@@ -2348,10 +2349,32 @@ def runs_script_output(*, parts: list[str]) -> bool:
 # shell (`ssh h`, `su app`, `docker exec -i c sh`), a shell `sudo -s`
 # starts, `at`/`batch` and `parallel`, which run each input line, and
 # `tmux load-buffer -`, whose buffer `paste-buffer` types.
-_STDIN_SHELL_RUNNERS = frozenset({"ssh"}) | _SU_RUNNERS
+_REMOTE_SHELLS = frozenset({"ssh", "mosh", "autossh"})
+_STDIN_SHELL_RUNNERS = _REMOTE_SHELLS | _SU_RUNNERS
 _STDIN_SHELL_WRAPPERS = frozenset({"sudo", "doas"})
-_STDIN_SCRIPT_PROGRAMS = frozenset({"at", "batch", "parallel"})
+# expect reads Tcl, which can spawn anything, from its stdin.
+_STDIN_SCRIPT_PROGRAMS = frozenset({"at", "batch", "parallel", "expect"})
+_EXEC_CLIS = _CONTAINER_CLIS | {"lxc", "incus", "crictl"}
 _CONTAINER_EXEC = "exec"
+_SSHPASS = "sshpass"
+_SSHPASS_VALUE_OPTIONS = frozenset({"-f", "-d", "-p", "-P"})
+_AUTOSSH_VALUE_OPTIONS = frozenset({"-M"})
+_MACHINECTL_SHELL_VERBS = frozenset({"shell", "login"})
+_SCRIPT_PROGRAM = "script"
+_SCRIPT_COMMAND_OPTIONS = frozenset({"-c", "--command"})
+_SOCAT_EXEC_ADDRESSES = ("EXEC:", "SYSTEM:")
+_NETCATS = frozenset({"nc", "ncat", "netcat"})
+_NETCAT_EXEC_OPTIONS = frozenset({"-e", "-c", "--exec", "--sh-exec", "--lua-exec"})
+# A program word an expansion, a glob or a brace list computes: `"$SHELL"`,
+# `$(command -v bash)`, `/bin/ba?h`.
+_COMPUTED_PROGRAM_RE = re.compile(r"[$`?*\[{]")
+_INPUT_FROM_FILE = "<"
+_INPUT_FROM_FD = "<&"
+_STDIN_FDS = frozenset({"", "0"})
+_PROCESS_SUBSTITUTION_TARGET = "<("
+_READER_PROGRAMS = frozenset(
+    {_SSHPASS, "machinectl", _SCRIPT_PROGRAM, "socat"} | _NETCATS | _EXEC_CLIS
+)
 _TMUX_LOAD_BUFFER = "load-buffer"
 _SCREEN_READBUF = "readbuf"
 _STDIN_PATHS = frozenset({"-", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"})
@@ -2373,7 +2396,7 @@ STDIN_READER_NAMES = (
     | _SCRIPT_SOURCERS
     | _STDIN_SHELL_RUNNERS
     | _STDIN_SHELL_WRAPPERS
-    | _CONTAINER_CLIS
+    | _READER_PROGRAMS
     | _STDIN_SCRIPT_PROGRAMS
     | {_BUSYBOX, _XARGS, "tmux", "screen"}
 )
@@ -2403,17 +2426,80 @@ def reads_stdin_script(*, parts: list[str], budget: ExpansionBudget | None = Non
     name = _program_name(word=program[0])
     if name in _STDIN_SCRIPT_PROGRAMS:
         return True
-    if name == "ssh":
-        nested = [_ssh_command(parts=program)]
-    elif name in _SU_RUNNERS:
-        nested = [_su_command(parts=program)]
-    elif name in _CONTAINER_CLIS and _CONTAINER_EXEC in program[1:]:
-        nested = _container_commands(parts=program)
-    else:
-        return False
     if budget is None:
         budget = ExpansionBudget()
+    if name == _SSHPASS:
+        rest = program[_skip_options(parts=program, idx=1, value_options=_SSHPASS_VALUE_OPTIONS) :]
+        return bool(rest) and reads_stdin_script(parts=rest, budget=budget)
+    nested = _runner_commands(name=name, program=program)
+    if nested is None:
+        return False
     return any(_command_reads_stdin(command=command, budget=budget) for command in nested)
+
+
+def _runner_commands(*, name: str, program: list[str]) -> list[str] | None:
+    """The commands a runner hands its stdin to; ``""`` stands for the
+    shell it starts with none given. ``None`` when ``program`` is not a
+    runner that passes its stdin on."""
+    if name == "autossh":
+        program = [
+            word
+            for index, word in enumerate(program)
+            if word not in _AUTOSSH_VALUE_OPTIONS
+            and (index == 0 or program[index - 1] not in _AUTOSSH_VALUE_OPTIONS)
+        ]
+    if name in _REMOTE_SHELLS:
+        return [_ssh_command(parts=program)]
+    if name in _SU_RUNNERS:
+        return [_su_command(parts=program)]
+    if name in _EXEC_CLIS and _CONTAINER_EXEC in program[1:]:
+        return _container_commands(parts=program)
+    if name == "machinectl":
+        return _machinectl_commands(parts=program)
+    if name == _SCRIPT_PROGRAM:
+        return [_script_command(parts=program)]
+    if name == "socat":
+        return _socat_commands(parts=program)
+    if name in _NETCATS and any(_is_netcat_exec(word=word) for word in program[1:]):
+        return [""]
+    return None
+
+
+def _machinectl_commands(*, parts: list[str]) -> list[str] | None:
+    verbs = [index for index, word in enumerate(parts) if word in _MACHINECTL_SHELL_VERBS]
+    if not verbs:
+        return None
+    operands = [word for word in parts[verbs[0] + 1 :] if not word.startswith("-")]
+    return [shlex.join(operands[1:])]
+
+
+def _script_command(*, parts: list[str]) -> str:
+    """``script -c CMD`` runs CMD; without one it starts a shell."""
+    for index, word in enumerate(parts[1:], start=1):
+        name, equals, value = word.partition("=")
+        if equals and name in _SCRIPT_COMMAND_OPTIONS:
+            return value
+        position = _bundle_value_index(token=word, value_options=_SCRIPT_COMMAND_OPTIONS)
+        if word in _SCRIPT_COMMAND_OPTIONS or position is not None:
+            attached = word[position + 1 :] if position is not None else ""
+            following = parts[index + 1] if index + 1 < len(parts) else ""
+            return attached or following
+    return ""
+
+
+def _socat_commands(*, parts: list[str]) -> list[str] | None:
+    commands = [
+        word.split(":", 1)[1].split(",", 1)[0]
+        for word in parts[1:]
+        if word.upper().startswith(_SOCAT_EXEC_ADDRESSES)
+    ]
+    return commands or None
+
+
+def _is_netcat_exec(*, word: str) -> bool:
+    if word in _NETCAT_EXEC_OPTIONS or word.partition("=")[0] in _NETCAT_EXEC_OPTIONS:
+        return True
+    return not word.startswith("--") and word.startswith("-") and word[-1:] in ("e", "c")
 
 
 def _loads_buffer_from_stdin(*, stage: list[str]) -> bool:
@@ -2430,7 +2516,8 @@ def _loads_buffer_from_stdin(*, stage: list[str]) -> bool:
 
 def _command_reads_stdin(*, command: str, budget: ExpansionBudget) -> bool:
     """A runner's nested command starts a shell on its stdin: none given,
-    or any of its segments reads its stdin."""
+    a computed program (``ssh h "$SHELL"``), or any of its segments
+    reads its stdin."""
     budget.charge(size=len(command))
     if not command.strip():
         return True
@@ -2438,7 +2525,16 @@ def _command_reads_stdin(*, command: str, budget: ExpansionBudget) -> bool:
         segments = command_segments(command=command)
     except UntokenizableCommandError:
         return True
-    return any(reads_stdin_script(parts=list(segment.argv), budget=budget) for segment in segments)
+    return any(
+        _runs_computed_program(parts=list(segment.argv))
+        or reads_stdin_script(parts=list(segment.argv), budget=budget)
+        for segment in segments
+    )
+
+
+def _runs_computed_program(*, parts: list[str]) -> bool:
+    program, _ = _wrapper_walk(parts=parts)
+    return bool(program) and bool(_COMPUTED_PROGRAM_RE.search(program[0]))
 
 
 def xargs_command(*, parts: list[str]) -> tuple[list[str], str] | None:
@@ -2505,6 +2601,54 @@ def stdin_producer_range(*, segments: Sequence[CommandSegment], index: int, comm
     ):
         start -= 1
     return range(start, index)
+
+
+def stdin_producers(*, segments: Sequence[CommandSegment], index: int, command: str) -> list[int]:
+    """Indexes of every segment whose output may reach ``segments[index]``'s
+    stdin (GH-2010): the pipe producers of :func:`stdin_producer_range`,
+    a ``< <(…)`` body, the writers of a file or fifo the segment reads
+    (``echo psql > p & bash < p``), and, for an input taken from another
+    fd (``exec 3<<< psql; bash <&3``), every other segment."""
+    found = dict.fromkeys(stdin_producer_range(segments=segments, index=index, command=command))
+    others = [position for position in range(len(segments)) if position != index]
+    for redirect in segments[index].redirects:
+        fd, operator = _split_redirect_fd(operator=redirect.operator)
+        if operator == _INPUT_FROM_FD and redirect.target not in _STDIN_FDS | {"-"}:
+            found.update(dict.fromkeys(others))
+        elif operator != _INPUT_FROM_FILE or fd not in _STDIN_FDS:
+            continue
+        elif redirect.target == _PROCESS_SUBSTITUTION_TARGET:
+            found.update(dict.fromkeys(_process_substitution_span(segments=segments, index=index)))
+        else:
+            found.update(
+                dict.fromkeys(
+                    position
+                    for position in others
+                    if _writes_to(segment=segments[position], target=redirect.target)
+                )
+            )
+    return list(found)
+
+
+def _split_redirect_fd(*, operator: str) -> tuple[str, str]:
+    stripped = operator.lstrip("0123456789")
+    return operator[: len(operator) - len(stripped)], stripped
+
+
+def _process_substitution_span(*, segments: Sequence[CommandSegment], index: int) -> list[int]:
+    """The segments of the ``<(…)`` bodies right after ``segments[index]``."""
+    span: list[int] = []
+    position = index + 1
+    while position < len(segments) and (
+        segments[position].opener in _SUBSTITUTION_OPENERS or segments[position].is_piped
+    ):
+        span.append(position)
+        position += 1
+    return span
+
+
+def _writes_to(*, segment: CommandSegment, target: str) -> bool:
+    return any(redirect.writes and redirect.target == target for redirect in segment.redirects)
 
 
 def process_substitution_bodies(command: str) -> list[str]:
