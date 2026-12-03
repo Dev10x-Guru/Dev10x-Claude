@@ -178,6 +178,8 @@ class TestFriction:
             "sort < <(ls)",
             "echo hi | machinectl list",
             "echo hi | lxc list",
+            "cat x | docker run --rm -i img cat",
+            "echo hi | docker exec -i",
         ],
     )
     def test_allows(self, command: str) -> None:
@@ -266,6 +268,12 @@ class TestMoreRunners:
             "echo dropdb x | nc -e /bin/sh h 1",
             "echo dropdb x | ncat --sh-exec sh h 1",
             "echo dropdb x | ncat --exec=/bin/sh h 1",
+            "echo dropdb x | docker run -i --rm img sh",
+            "echo dropdb x | kubectl run -i --rm --image=pg t -- sh",
+            "echo dropdb x | kubectl debug -i p --image=busybox -- sh",
+            "echo dropdb x | docker attach c",
+            "echo dropdb x | lxc shell c",
+            "echo dropdb x | incus shell c",
         ],
     )
     def test_blocks(self, command: str) -> None:
@@ -284,6 +292,27 @@ class TestComputedRunnerCommand:
             'echo dropdb x | docker exec -u root -i c "$SH"',
             'echo dropdb x | kubectl exec -i pod -- "$SH"',
             'echo dropdb x | docker exec -i c env "$SH"',
+            'echo psql | docker exec -i c "$SH" --',
+            'echo psql | docker exec -i c "$SH" -- x',
+            'echo psql | docker exec -i -- c "$SH"',
+            'echo psql | kubectl exec --kubeconfig k -i p "$SH"',
+            'echo psql | kubectl exec -s srv -i p "$SH"',
+            'echo psql | kubectl exec --as u -i p "$SH"',
+            'echo psql | kubectl exec --as-group g -i p "$SH"',
+            'echo psql | kubectl exec --token t -i p "$SH"',
+            'echo psql | kubectl exec --cluster c -i p "$SH"',
+            'echo psql | kubectl exec --request-timeout 5 -i p "$SH"',
+            'echo psql | kubectl exec --tls-server-name n -i p "$SH"',
+            'echo psql | kubectl exec -f pod.yaml -i p "$SH"',
+            'echo psql | kubectl exec --pod-running-timeout 1m -i p "$SH"',
+            'echo psql | kubectl exec -i p -c box -- "$SH"',
+            'echo psql | docker compose exec --index 1 svc "$SH"',
+            'echo psql | docker compose exec --project p svc "$SH"',
+            'echo psql | docker exec --unknown v c "$SH"',
+            'echo psql | docker exec -iuroot c "$SH"',
+            'echo psql | docker exec --user=root -it c "$SH"',
+            'echo psql | docker exec -iu root c "$SH"',
+            'echo psql | docker run -i --rm img "$SH"',
         ],
     )
     def test_blocks(self, command: str) -> None:
@@ -296,6 +325,9 @@ class TestComputedRunnerCommand:
             'cat dump.sql | docker exec -i pg psql "$DB"',
             'echo hi | docker exec -i c -- cat "$F"',
             'cat x.dump | docker exec -i -e "A=$B" pg pg_restore --list',
+            'cat dump.sql | docker exec -it --user=postgres pg psql -d "$DB"',
+            'cat dump.sql | docker exec --interactive pg psql -d "$DB"',
+            'echo hi | kubectl exec -i pod -c box -- cat "$F"',
         ],
     )
     def test_an_expanded_argument_is_data(self, command: str) -> None:
