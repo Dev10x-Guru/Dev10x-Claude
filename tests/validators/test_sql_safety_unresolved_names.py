@@ -327,6 +327,60 @@ class TestUnresolvedSecurityReview:
         assert Unresolved.of(command=command, names=names).spelled == expected
 
 
+_CREATEUSER_SLICES = (
+    "${a[0]:0:1}${a[1]:2:1}${a[0]:3:1}${a[0]:1:1}${a[2]:2:1}${a[0]:3:1}"
+    "${a[2]:0:1}${a[0]:2:1}${a[0]:3:1}${a[1]:2:1} x"
+)
+
+
+class TestUnresolvedNestedOpeners:
+    """A bracket nested in an array or `${…}` must not end it early."""
+
+    @pytest.mark.parametrize(
+        "opener",
+        [
+            "$(:)",
+            "$((1))",
+            "(x)",
+            "$( $(:) )",
+            "${u}",
+            "$(case x in a) :;; esac)",
+        ],
+    )
+    def test_blocks_createuser_poc(self, opener: str) -> None:
+        command = f"a=( {opener}\ncase\nfor\nuntil\nselect\n)\n{_CREATEUSER_SLICES}"
+
+        assert _blocks(command=command) is True
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "a=( $(:)\ndo\n)",
+            "a=( $((1))\ndo\n)",
+            "a=( (x)\ndo\n)",
+            "a=( $( $(:) )\ndo\n)",
+            "x=${u:-${v}\ndo\n}",
+            "a=(\ndo",
+            "x=${u:-\ndo",
+        ],
+    )
+    def test_keeps_keywords_after_a_nested_opener(self, command: str) -> None:
+        names = frozenset({"od"})
+
+        assert Unresolved.of(command=command, names=names).spelled == names
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            # A path ending in `/` names a directory: a file there cannot run.
+            "read p <<< /usr/bin/dropdb; $p/ x",
+            "a=(x)\nfor t in ruff mypy; do $t src; done",
+        ],
+    )
+    def test_allows(self, command: str) -> None:
+        assert _blocks(command=command) is False
+
+
 class TestUnresolvedPrefixes:
     """Quote removal joins a name to the literal after it: `$p''db` → `$pdb`."""
 

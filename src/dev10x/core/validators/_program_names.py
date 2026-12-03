@@ -87,7 +87,8 @@ _KEYWORDS_RE = re.compile(
 )
 _COMMAND_SEPARATORS = frozenset(";&|\n")
 # `a=(` opens an array and `${` a parameter expansion: inside either, a
-# newline separates data, not commands. Keyed by (char, previous char).
+# newline separates data, not commands. Keyed by (char, previous char),
+# valued by the closer.
 _DATA_OPENERS = {("(", "="): ")", ("{", "$"): "}"}
 _HEREDOC_RE = re.compile(r"<<(?!<)")
 
@@ -272,10 +273,14 @@ def _without_keywords(*, command: str) -> str:
     quoted or escaped value such as ``'x; do y'``, ``$'\\'; do '`` or
     ``x\\;do`` keeps its letters. So does a newline inside an array
     ``a=(…)`` or a parameter expansion ``${…}``, where a line is data.
+
+    A bracket nested in such data (``$(:)``, ``$((1))``, ``(x)``, a
+    ``case`` pattern's ``)``) could end it early, and one left open
+    leaves its extent unknown: either way nothing is blanked.
     """
     kept: list[str] = []
     quote = ""
-    closers: list[str] = []
+    closer = ""
     previous = ""
     at_command = True
     index = 0
@@ -299,13 +304,15 @@ def _without_keywords(*, command: str) -> str:
             continue
         if char in "'\"":
             quote = "$'" if char == "'" and previous == "$" else char
+        elif closer and (char == "(" or (char, previous) in _DATA_OPENERS):
+            return command
+        elif closer and char == closer:
+            closer = ""
         elif (char, previous) in _DATA_OPENERS:
-            closers.append(_DATA_OPENERS[(char, previous)])
-        elif closers and char == closers[-1]:
-            closers.pop()
+            closer = _DATA_OPENERS[(char, previous)]
         previous = char
-        at_command = char in _COMMAND_SEPARATORS and not closers
-    return "".join(kept)
+        at_command = char in _COMMAND_SEPARATORS and not closer
+    return command if closer else "".join(kept)
 
 
 def _literal_tail(*, word: str) -> str:
