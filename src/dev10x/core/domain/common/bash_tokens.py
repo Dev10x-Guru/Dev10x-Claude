@@ -2354,7 +2354,9 @@ _STDIN_SHELL_RUNNERS = _REMOTE_SHELLS | _SU_RUNNERS
 _STDIN_SHELL_WRAPPERS = frozenset({"sudo", "doas"})
 # expect reads Tcl, which can spawn anything, from its stdin.
 _STDIN_SCRIPT_PROGRAMS = frozenset({"at", "batch", "parallel", "expect"})
-_EXEC_CLIS = _CONTAINER_CLIS | {"lxc", "incus", "crictl"}
+_DOCKER_COMPOSE = "docker-compose"
+_COMPOSE_VERB = "compose"
+_EXEC_CLIS = _CONTAINER_CLIS | {"lxc", "incus", "crictl", _DOCKER_COMPOSE}
 _CONTAINER_RUN_VERBS = frozenset({"exec", "run", "debug"})
 _CONTAINER_SHELL_VERBS = frozenset({"attach", "shell"})
 _CONTAINER_STDIN_VERBS = _CONTAINER_RUN_VERBS | _CONTAINER_SHELL_VERBS
@@ -2399,8 +2401,11 @@ _KUBECTL_EXEC_OPTIONS = _ExecOptions(
 _EXEC_OPTION_TABLES = {
     "docker": _DOCKER_EXEC_OPTIONS,
     "podman": _DOCKER_EXEC_OPTIONS,
+    _DOCKER_COMPOSE: _DOCKER_EXEC_OPTIONS,
     "kubectl": _KUBECTL_EXEC_OPTIONS,
 }
+# Quoting can survive into a word: `--entrypoint ""` resets the entrypoint.
+_EMPTY_WORDS = frozenset({"", '""', "''"})
 _SSHPASS = "sshpass"
 _SSHPASS_VALUE_OPTIONS = frozenset({"-f", "-d", "-p", "-P"})
 _AUTOSSH_VALUE_OPTIONS = frozenset({"-M"})
@@ -2502,13 +2507,17 @@ def _container_reads_stdin(*, program: list[str], verb: int, budget: ExpansionBu
     them may be an argument (``psql -d "$DB"``). Only a command slot read
     unambiguously narrows the computed-program check to that slot; when
     any option is unknown or ``--`` sits out of place, a computed word
-    anywhere in the argv counts as a shell.
+    anywhere in the argv counts as a shell. So does any global option
+    before the verb, since its value could be read as the verb.
     """
     if program[verb] in _CONTAINER_SHELL_VERBS:
         return True
-    table = _EXEC_OPTION_TABLES.get(_program_name(word=program[0]))
+    name = _program_name(word=program[0])
+    table = _EXEC_OPTION_TABLES.get(name)
     slot = (
-        None if table is None else _container_command(parts=program, start=verb + 1, table=table)
+        _container_command(parts=program, start=verb + 1, table=table)
+        if table is not None and verb == _fixed_verb_index(name=name, program=program)
+        else None
     )
     if slot is None:
         computed = any(_COMPUTED_PROGRAM_RE.search(word) for word in program[verb + 1 :])
@@ -2530,6 +2539,14 @@ def _container_reads_stdin(*, program: list[str], verb: int, budget: ExpansionBu
     )
 
 
+def _fixed_verb_index(*, name: str, program: list[str]) -> int:
+    """Where the verb sits when no global option comes before it:
+    ``docker exec``, ``docker compose exec``, ``docker-compose exec``."""
+    if name != _DOCKER_COMPOSE and program[1:2] == [_COMPOSE_VERB]:
+        return 2
+    return 1
+
+
 @dataclass(frozen=True)
 class _ContainerSlot:
     """A container command slot read for sure; ``entrypoint`` says the
@@ -2548,7 +2565,9 @@ def _container_command(
     """The argv in a container CLI's command slot, after the verb's options,
     the container name and an optional ``--``, led by any ``--entrypoint``.
     ``None`` when the slot cannot be read for sure: an unknown option, a
-    ``--`` before the container name, or no container name at all."""
+    ``--`` before the container name, no container name at all, or an
+    empty or computed ``--entrypoint`` that hands the slot to the image's
+    next word."""
     walk = _skip_known_exec_options(parts=parts, idx=start, table=table)
     if walk is None or walk.idx >= len(parts) or parts[walk.idx] == "--":
         return None
@@ -2557,6 +2576,8 @@ def _container_command(
         return None
     idx = after.idx + 1 if after.idx < len(parts) and parts[after.idx] == "--" else after.idx
     entrypoints = [*walk.entrypoints, *after.entrypoints]
+    if any(value in _EMPTY_WORDS or _COMPUTED_PROGRAM_RE.search(value) for value in entrypoints):
+        return None
     return _ContainerSlot(argv=[*entrypoints[-1:], *parts[idx:]], entrypoint=bool(entrypoints))
 
 
