@@ -5,6 +5,136 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 
 ## Unreleased
 
+## 0.117.0 — Read BigQuery Safely, Harvest Lessons
+
+Released 2026-12-03
+
+### Breaking / upgrade notes
+
+- **Every `bq` verb outside a read-only allowlist is now refused** —
+  DX004 used to judge only `bq query`, so `bq rm`, `load`, `cp`, `mk`
+  and the rest ran unchecked. Only `ls`, `show`, `head`, `query`,
+  `version`, `help`, `info`, `wait` and `get-iam-policy` pass, and
+  flag files, `BIGQUERYRC`, `FLAGS_*` and unknown flags are refused.
+  Move BigQuery reads to the new `dev10x-db:bq` skill; plugin-doctor's
+  `raw-bq-allow` strategy points at any `Bash(bq:*)` allow worth
+  moving to `deny`
+  ([GH-1633](https://github.com/Dev10x-Guru/Dev10x-Claude/issues/1633),
+  [GH-2019](https://github.com/Dev10x-Guru/Dev10x-Claude/issues/2019))
+- **A new satellite, `dev10x-kb`, ships the lesson harvest** — install
+  it with `claude plugin install dev10x-kb@Dev10x-Guru` to use
+  `dev10x-kb:lesson-harvest`; it depends only on `dev10x`
+  ([GH-1985](https://github.com/Dev10x-Guru/Dev10x-Claude/issues/1985))
+
+### Features
+
+- **Read-only BigQuery through MCP tools** — `dev10x-db:bq` replaces
+  a blanket `Bash(bq query:*)` allow, which approved writes as readily
+  as reads, with `bq_query`, `bq_datasets`, `bq_tables` and
+  `bq_schema` on the `db` server. Each query is dry-run first and runs
+  only when BigQuery's own parser reports a plain `SELECT`; the rc
+  file and flag env vars are cut off, ids are regex-checked, and rows,
+  bytes billed, SQL size and runtime are capped. DX004 and the tool
+  share one read-only SQL rule set, so they cannot drift
+  ([GH-1633](https://github.com/Dev10x-Guru/Dev10x-Claude/issues/1633),
+  [GH-2019](https://github.com/Dev10x-Guru/Dev10x-Claude/issues/2019))
+- **Harvest lessons from videos, articles and podcasts** — lesson
+  harvesting used to work only for YouTube, through a private skill
+  tied to one machine. `dev10x-kb:lesson-harvest` fetches YouTube
+  captions, web pages (via defuddle) and Spotify episodes (transcribed
+  locally from the matching feed), then files insights, claim checks
+  and one hub row per source into the knowledge vault, refreshing a
+  row on re-fetch instead of duplicating it. Vault places come from
+  `kb:` in `knowledge-vault.yaml`, now shared with `reflect`
+  ([GH-1985](https://github.com/Dev10x-Guru/Dev10x-Claude/issues/1985))
+- **Review fixups are squashed by who signs them off** — agent-owned
+  fixups from the review loop are squashed before a PR reaches the
+  team, while human-round fixups stay until the reviewer answers a
+  `squash ask=<n>` comment. The new `squash_answer_status` tool reads
+  that answer unattended, fails closed on anything in doubt, and
+  counts a yes only from a reviewer with real write permission;
+  `gh-pr-monitor` grooms on it in a new Phase 2.6
+  ([GH-2008](https://github.com/Dev10x-Guru/Dev10x-Claude/issues/2008),
+  [GH-2014](https://github.com/Dev10x-Guru/Dev10x-Claude/issues/2014),
+  [GH-2028](https://github.com/Dev10x-Guru/Dev10x-Claude/issues/2028))
+- **Merge past a red leg the base branch also carries** — three AFK
+  sessions stalled on the same "merge anyway" widget for a test that
+  failed on develop too. `gh-pr-merge` now compares each red leg with
+  the base, records the evidence, and resolves the merge by the
+  project's posture when every leg is base-red
+  ([GH-1891](https://github.com/Dev10x-Guru/Dev10x-Claude/issues/1891))
+- **BPMN and themed mermaid diagrams on Overwatch artifact pages** —
+  BPMN no longer needs the claude.ai export, and mermaid follows the
+  page's palette in light and dark
+  ([GH-1955](https://github.com/Dev10x-Guru/Dev10x-Claude/issues/1955))
+- **Settings backups stay bounded** — repeated cleanup passes left
+  150+ `settings.local.json.bak.*` files; only the newest 10 per file
+  are now kept
+  ([GH-1995](https://github.com/Dev10x-Guru/Dev10x-Claude/issues/1995))
+
+### Security
+
+- **DX004 judges psql by what each command actually runs** — psql
+  hidden behind tracers and terminal runners, typed into tmux or
+  screen (even across several calls), set as a pager, editor or
+  variable, built from substitutions, globs or escapes, or run from a
+  shell's `-c` string, a heredoc or git's exec forms is now blocked,
+  with the old word rule kept as a fail-closed floor
+  ([GH-1809](https://github.com/Dev10x-Guru/Dev10x-Claude/issues/1809),
+  [GH-1998](https://github.com/Dev10x-Guru/Dev10x-Claude/issues/1998),
+  [GH-2001](https://github.com/Dev10x-Guru/Dev10x-Claude/issues/2001),
+  [GH-2005](https://github.com/Dev10x-Guru/Dev10x-Claude/issues/2005),
+  [GH-2010](https://github.com/Dev10x-Guru/Dev10x-Claude/issues/2010))
+- **No command outlasts the hook to slip through** — a hook killed at
+  its timeout is not a block. Nested container CLIs, wrapper chains,
+  repeated substitutions, screen payloads and DX014's lead/tail
+  patterns were super-linear; every walk now runs in linear time or
+  is refused as too complex
+  ([GH-2017](https://github.com/Dev10x-Guru/Dev10x-Claude/issues/2017),
+  [GH-2027](https://github.com/Dev10x-Guru/Dev10x-Claude/issues/2027))
+- **An Overwatch artifact stays with the session that owns it** —
+  reusing an artifact id no longer takes over its events silently
+  (`--take-over` does it on purpose), and page control bytes are
+  escaped before they reach a session prompt
+  ([GH-1982](https://github.com/Dev10x-Guru/Dev10x-Claude/issues/1982))
+
+### Fixes
+
+- **New worktrees keep the tracked rules of their branch** — a stale
+  installed post-checkout hook rsynced the main checkout's older
+  `.claude/` into each new worktree; `create_worktree` now restores
+  any tracked file the hook changed and reports the stale hook
+  ([GH-2032](https://github.com/Dev10x-Guru/Dev10x-Claude/issues/2032))
+- **A boot-started Overwatch unit finds `claude` and `herdr`** — the
+  generated unit now carries a `PATH`
+  ([GH-1981](https://github.com/Dev10x-Guru/Dev10x-Claude/issues/1981))
+- **`permission clean` leaves git-tracked settings alone**, like every
+  other settings writer
+  ([GH-1983](https://github.com/Dev10x-Guru/Dev10x-Claude/issues/1983))
+- **Self-review fixups are groomed before the first human review**,
+  and late supervisor work re-runs Verify-AC and offers the groom
+  ([GH-1989](https://github.com/Dev10x-Guru/Dev10x-Claude/issues/1989),
+  [GH-1990](https://github.com/Dev10x-Guru/Dev10x-Claude/issues/1990))
+- **Every self-QA video reaches the PR with its poster**, ticket or not
+  ([GH-1991](https://github.com/Dev10x-Guru/Dev10x-Claude/issues/1991))
+- **`dev10x-teach` installed alone finds its eval-gap script**
+  ([GH-1992](https://github.com/Dev10x-Guru/Dev10x-Claude/issues/1992))
+- **The artifact nav stays a side column on wide screens**
+  ([GH-1982](https://github.com/Dev10x-Guru/Dev10x-Claude/issues/1982))
+- **Timing tests measure against a reference walk, not the clock**, so
+  slow CI runners no longer fail PRs that touch no code
+  ([GH-2026](https://github.com/Dev10x-Guru/Dev10x-Claude/issues/2026))
+- **Five files shipped in 0.116.0 pass pre-commit again**
+  ([GH-1993](https://github.com/Dev10x-Guru/Dev10x-Claude/issues/1993))
+
+### Docs
+
+- **Coding skills' relative links resolve after the move to
+  `plugins/coding/`**, and a test now fails on a broken one
+  ([GH-2016](https://github.com/Dev10x-Guru/Dev10x-Claude/issues/2016))
+- **The review-readiness audit doc is listed in the rule index**
+  ([GH-2012](https://github.com/Dev10x-Guru/Dev10x-Claude/issues/2012))
+
 ## 0.116.0 — Split Into Satellite Plugins
 
 Released 2026-11-16
