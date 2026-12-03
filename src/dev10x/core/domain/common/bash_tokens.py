@@ -1467,38 +1467,9 @@ def command_position_re(*, program: str, word_end: bool = True) -> re.Pattern[st
 _FALLBACK_KEYWORDS = frozenset(
     {"if", "then", "else", "elif", "do", "while", "until", "!", "coproc", "}"}
 )
-# Runners whose later words may be the program they run: wrappers,
-# shells, user switchers and launchers. find's -exec options run the
-# words after them too.
-_FALLBACK_RUNNERS = frozenset(_COMMAND_WRAPPERS) | {
-    "watch",
-    "eval",
-    "flock",
-    "builtin",
-    "ssh",
-    "sh",
-    "bash",
-    "zsh",
-    "dash",
-    "ksh",
-    "mksh",
-    "fish",
-    "xonsh",
-    "busybox",
-    "su",
-    "runuser",
-    "doas",
-    "pkexec",
-    "parallel",
-    "sshpass",
-    "at",
-    "batch",
-    "script",
-    "expect",
-    "socat",
-    "nc",
-    "ncat",
-}
+# The runners whose later words may be the program they run,
+# `_FALLBACK_RUNNERS`, are derived from the stdin readers further down,
+# so the tokenized walk and this fallback cannot drift apart.
 # Container CLIs run the words after one of these verbs.
 _FALLBACK_VERB_RUNNERS = frozenset(
     {"docker", "podman", "kubectl", "lxc", "incus", "crictl", "nerdctl", "oc", "docker-compose"}
@@ -1545,13 +1516,28 @@ def _fallback_bare(*, word: str) -> str:
     return word.replace("'", "").replace('"', "").replace("\\", "")
 
 
-def _toggles_quote(*, word: str, quote: str) -> bool:
-    """Whether ``word`` opens or closes ``quote``. ``\\"`` is an escaped
-    double quote; inside single quotes a backslash is literal."""
-    count = word.count(quote)
-    if quote == '"':
-        count -= word.count('\\"')
-    return count % 2 == 1
+def _toggles_quote(*, word: str, quote: str, inside: bool) -> bool:
+    """Whether ``word`` opens ``quote``, or closes it when ``inside`` it.
+
+    An escaped quote (``\\"``, ``\\'``) does not count, except that inside
+    single quotes a backslash is literal, so ``\\'`` closes them.
+    """
+    escaped = 0 if inside and quote == "'" else word.count("\\" + quote)
+    return (word.count(quote) - escaped) % 2 == 1
+
+
+# An assigned value that runs on into the next word: `FOO=a\ b psql`.
+_ESCAPED_BLANK = "\\"
+
+
+def _open_value(*, word: str) -> str:
+    """What keeps an assigned value open past ``word``: the quote it opens,
+    :data:`_ESCAPED_BLANK` when it ends on an escaped blank, or nothing."""
+    quote = next(
+        (quote for quote in "'\"" if _toggles_quote(word=word, quote=quote, inside=False)), ""
+    )
+    trailing = len(word) - len(word.rstrip("\\"))
+    return quote or (_ESCAPED_BLANK if trailing % 2 == 1 else "")
 
 
 @dataclass
@@ -1621,9 +1607,13 @@ def fallback_calls(
         if skip_next:
             skip_next = False
             continue
+        if open_quote == _ESCAPED_BLANK:
+            # The value runs on past an escaped blank: `FOO=a\ b psql`.
+            open_quote = _open_value(word=word)
+            continue
         if open_quote:
             # The rest of an assigned value with a blank: `FOO='a b' psql`.
-            if _toggles_quote(word=word, quote=open_quote):
+            if _toggles_quote(word=word, quote=open_quote, inside=True):
                 open_quote = ""
             continue
         bare = _fallback_bare(word=word)
@@ -1647,9 +1637,7 @@ def fallback_calls(
         if bare in _FALLBACK_KEYWORDS:
             continue
         if _FALLBACK_ASSIGNMENT_RE.match(bare):
-            open_quote = next(
-                (quote for quote in "'\"" if _toggles_quote(word=word, quote=quote)), ""
-            )
+            open_quote = _open_value(word=word)
             continue
         if _FALLBACK_REDIRECT_RE.match(bare):
             skip_next = bool(_FALLBACK_BARE_REDIRECT_RE.fullmatch(bare))
@@ -1675,7 +1663,8 @@ def _fallback_call_name(
         return name
     if computed and bare[:1] in ("$", "`"):
         return "$"
-    if shaped and _FALLBACK_SHAPE_RE.search(word):
+    # `FOO=a\'b` assigns; it is never the program, however it is spelled.
+    if shaped and _FALLBACK_SHAPE_RE.search(word) and not _FALLBACK_ASSIGNMENT_RE.match(bare):
         return SHAPED_CALL
     return None
 
@@ -2484,7 +2473,7 @@ def _runner_bodies(*, unit: str, screen_budget: ExpansionBudget) -> list[NestedC
 # Shells that run a script given as a `-c` string, a heredoc or a
 # here-string, and the builtins that run a script file (GH-2005).
 _SHELLS = frozenset(
-    {"sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "ash", "rbash", "mksh"}
+    {"sh", "bash", "zsh", "dash", "ksh", "ksh93", "csh", "tcsh", "fish", "ash", "rbash", "mksh"}
     | {"xonsh", "elvish", "nu", "pwsh", "rc", "es", "login", "sg", "newgrp"}
 )
 _SCRIPT_SOURCERS = frozenset({"source", "."})
@@ -2667,6 +2656,15 @@ STDIN_READER_NAMES = (
     | _READER_PROGRAMS
     | _STDIN_SCRIPT_PROGRAMS
     | {_BUSYBOX, _XARGS, "tmux", "screen"}
+)
+# Runners whose later words may be the program they run, for
+# `fallback_calls` (GH-2010): wrappers, every stdin reader except the
+# container CLIs (which run only behind a verb, `_FALLBACK_VERB_RUNNERS`)
+# and the keystroke multiplexers, and find's -exec options.
+_FALLBACK_RUNNERS = (
+    frozenset(_COMMAND_WRAPPERS)
+    | {"watch", "eval", "flock", "builtin"}
+    | (STDIN_READER_NAMES - _EXEC_CLIS - {"tmux", "screen"})
 )
 
 

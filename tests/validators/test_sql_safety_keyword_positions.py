@@ -257,10 +257,20 @@ class TestReviewRound1:
         [
             'FOO="x \\" y" psql -c x' + _COMMENT_QUOTE,
             'if x; then FOO="a \\" b" dropdb x; fi' + _COMMENT_QUOTE,
+            "FOO=a\\'b\\ c psql -c x" + _COMMENT_QUOTE,
+            "if x; then FOO=a\\'b dropdb x; fi" + _UNCLOSED_DOUBLE,
+            "FOO='a b\\' psql -c x" + _UNCLOSED_DOUBLE,
+            "watch FOO=a\\ b\\ c dropdb x" + _UNCLOSED_DOUBLE,
         ],
     )
     def test_an_escaped_quote_does_not_close_a_value(self, command: str) -> None:
         assert _blocks(command=command) is True
+
+    @pytest.mark.parametrize(
+        "shell", ["ash", "rbash", "csh", "tcsh", "ksh93", "mosh", "autossh", "machinectl"]
+    )
+    def test_reads_past_every_shell_the_walk_knows(self, shell: str) -> None:
+        assert _blocks(command=f"{shell} x psql" + _UNCLOSED_DOUBLE) is True
 
     @pytest.mark.parametrize(
         "command",
@@ -427,6 +437,10 @@ class TestFallbackCalls:
             ("docker compose exec db psql", 27),
             ("kubectl -n ns exec p -- psql", 28),
             ('FOO="x \\" y" psql', 17),
+            ("FOO=a\\'b\\ c psql", 16),
+            ("FOO='a b\\' psql", 15),
+            ("FOO=a\\ b\\ c psql", 16),
+            ("FOO=$'\\x41' psql", 16),
             ("coproc W { psql", 15),
         ],
     )
