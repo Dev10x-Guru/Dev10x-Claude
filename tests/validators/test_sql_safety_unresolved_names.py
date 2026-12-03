@@ -211,6 +211,60 @@ class TestUnresolvedSelfReview:
         assert _blocks(command=command) is False
 
 
+class TestUnresolvedImplicitNames:
+    """Names bash sets with no operand naming them, and more string operators."""
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "read <<< psql; $REPLY -d prod",
+            "read <<< dropdb; ${REPLY} x",
+            "read <<< dropdb; $REPLY x",
+            "mapfile <<< psql; ${MAPFILE[0]} -d prod",
+            "mapfile <<< dropdb; $MAPFILE x",
+            "readarray <<< bq; ${MAPFILE[0]} rm ds.t",
+            "getopts :p: o -p psql; $OPTARG -d prod",
+            "getopts :x: y -x dropdb; $OPTARG z",
+            "[[ psql =~ (.*) ]]; ${BASH_REMATCH[1]} -d prod",
+            "[[ dropdb =~ (.*) ]]; $BASH_REMATCH x",
+            "echo psql; $_ -d prod",
+            "echo dropdb; $_ x",
+            "echo dropdb; ${_} x",
+            "select x in psql; do $REPLY -d prod; done",
+            "select x in dropdb; do $REPLY y; done",
+            "mapfile -d , a <<< 'x,psql'; ${a[1]} -d prod",
+            "read -ra a <<< 'x dropdb'; ${a[1]} x",
+            "declare -g p=dropdb; $p x",
+            "typeset -a a=(x bq); ${a[1]} rm ds.t",
+            "printf -v 'a[1]' psql; ${a[1]} -d prod",
+            "x=sqlp; ${x:3}${x:0:3} -d prod",
+            "x=pqsl; ${x/qs/sq} -d prod",
+            "x=QB; y=${x,,}; ${y:1}${y:0:1} rm ds.t",
+            "x=bq; y=${x^^}; ${y,,} rm ds.t",
+            "x=PsQl; ${x,,} -d prod",
+            "x=psql; ${x[0]} -d prod",
+            "x=psql; ${x[@]:0:1} -d prod",
+            "declare -n a=b b=c c=d; d=psql; $a -d prod",
+            "x=dropdb; : ${y:=$x}; $y z",
+            "read p < <(printf psql); $p -d prod",
+            'IFS= read -r p <<< dropdb; "$p" x',
+        ],
+    )
+    def test_blocks(self, command: str) -> None:
+        assert _blocks(command=command) is True
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "for f in *.md; do echo $f; done",
+            "for t in ruff mypy; do $t src; done",
+            'read -r line < file; echo "$line"',
+        ],
+    )
+    def test_allows_daily_builtins(self, command: str) -> None:
+        assert _blocks(command=command) is False
+
+
 class TestUnresolvedPrefixes:
     """Quote removal joins a name to the literal after it: `$p''db` → `$pdb`."""
 

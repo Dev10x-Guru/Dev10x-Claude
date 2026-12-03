@@ -72,6 +72,10 @@ _NAME_SETTING_RE = re.compile(
     r"|export|readonly|let|eval)\b[^;&|\n]*"
 )
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# Names bash sets with no operand naming them: `read` and `select` fill
+# REPLY, `mapfile` MAPFILE, `getopts` OPTARG, `[[ =~ ]]` BASH_REMATCH,
+# and `$_` is the last argument of the previous command.
+_SHELL_SET_NAMES = frozenset({"REPLY", "MAPFILE", "OPTARG", "BASH_REMATCH", "_"})
 _POSITIONAL_RE = re.compile(r"\$(?:[0-9@*]|\{[0-9@*#])")
 _MAX_NAME_CHARS = 32
 # A keyword in command position is syntax, never a value a name can take:
@@ -177,7 +181,7 @@ class Unresolved:
     def of(cls, *, command: str, names: frozenset[str]) -> Unresolved:
         """What ``command`` leaves unresolved; ``names`` are the targets."""
         text = without_shell_quoting(text=command)
-        found = set(_ARRAY_ASSIGNMENT_RE.findall(text))
+        found = set(_ARRAY_ASSIGNMENT_RE.findall(text)) | _SHELL_SET_NAMES
         for match in _NAME_SETTING_RE.finditer(text):
             found.update(_IDENTIFIER_RE.findall(match.group(0)))
         return cls(
