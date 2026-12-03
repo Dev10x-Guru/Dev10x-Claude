@@ -163,6 +163,54 @@ class TestUnresolvedAdversarial:
         assert _blocks(command=command) is True
 
 
+class TestUnresolvedSelfReview:
+    """Ten slip-past attempts from the resumed worker's self-review."""
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "a5=psql; a4=$a5; a3=$a4; a2=$a3; a1=$a2; a0=$a1; $a0 -d prod",
+            "a5=b; a4=$a5; a3=$a4; a2=$a3; a1=$a2; ${a1}q rm ds.t",
+            "a2=b; a1=$a2; ${a1}q rm ds.t",
+            "b=ps; a=$b; ${a}ql -d prod",
+            "b=drop; a=$b; ${a}db x",
+            "c=dr; b=$c; a=${b}op; ${a}db x",
+            "x=zzpsql; ${x: -4} -d prod",
+            "x=zzpsql; ${x:(-4)} -d prod",
+            "arr=(a psql); i=1; ${arr[i]} -d prod",
+            "arr=(a psql); ${arr[$((0+1))]} -d prod",
+            "declare -A m=([k]=dropdb); ${m[k]} x",
+            "declare -n a=b; declare -n b=c; c=dropdb; $a x",
+            "r2=r1; r1=x; x=dropdb; ${!r2} x",
+            "x=psql; y=${x}; z=${y:0:4}; $z -d prod",
+            "x=abcq; y=${x:1:1}; z=${x:3}; $y$z rm ds.t",
+            "x=bbq; ${x#b} rm ds.t",
+            "x=bqq; ${x%q} rm ds.t",
+            "x=bz; ${x/z/q} rm ds.t",
+            "x=Bq; ${x,} rm ds.t",
+            "x=xdropdb; ${x:1} x",
+            "x=dropdb; ${x@Q} x",
+            "x=psql; ${x@L} -d prod",
+            "read -a a <<< 'x psql'; ${a[1]} -d prod",
+            "read -d '' p <<< dropdb; $p x",
+            "printf -v 'p' psql; $p -d prod",
+            "let p=1; arr=(x psql); ${arr[p]} -d prod",
+        ],
+    )
+    def test_blocks(self, command: str) -> None:
+        assert _blocks(command=command) is True
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "for f in *.md; do echo $f; done",
+            "for t in ruff mypy; do $t src; done",
+        ],
+    )
+    def test_allows_daily_loops(self, command: str) -> None:
+        assert _blocks(command=command) is False
+
+
 class TestUnresolvedPrefixes:
     """Quote removal joins a name to the literal after it: `$p''db` → `$pdb`."""
 
