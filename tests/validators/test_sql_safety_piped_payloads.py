@@ -313,6 +313,15 @@ class TestComputedRunnerCommand:
             'echo psql | docker exec --user=root -it c "$SH"',
             'echo psql | docker exec -iu root c "$SH"',
             'echo psql | docker run -i --rm img "$SH"',
+            'echo psql | kubectl exec p --unknown v "$SH"',
+            'echo psql | lxc exec -n c "$SH"',
+            'echo psql | incus exec -n c "$SH"',
+            'echo psql | crictl exec -i c "$SH"',
+            'echo psql | oc exec -i p -- "$SH"',
+            "echo psql | docker run -i --entrypoint sh img",
+            "echo psql | docker run -i --entrypoint=bash img",
+            'echo psql | docker run -i --entrypoint "$SH" img',
+            'echo psql | docker run -i --rm --unknown v img psql -d "$DB"',
         ],
     )
     def test_blocks(self, command: str) -> None:
@@ -328,10 +337,27 @@ class TestComputedRunnerCommand:
             'cat dump.sql | docker exec -it --user=postgres pg psql -d "$DB"',
             'cat dump.sql | docker exec --interactive pg psql -d "$DB"',
             'echo hi | kubectl exec -i pod -c box -- cat "$F"',
+            'echo hi | kubectl exec -i -n ns --user u pod -- cat "$F"',
+            'echo hi | docker run -i --rm img cat "$F"',
+            'echo hi | podman run -it --rm --name x -v "$PWD:/w" --network n img cat "$F"',
+            'echo hi | docker run -i --net=n -p 1:1 -w /w -u pg --init img cat "$F"',
+            'cat dump.sql | docker run -d -e "A=$B" --env-file f --platform p --pull never pg ls',
+            'echo hi | docker run -i --rm --entrypoint cat img "$F"',
         ],
     )
     def test_an_expanded_argument_is_data(self, command: str) -> None:
         assert _blocks(command=command) is False
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            'cat dump.sql | docker run -i --rm pg psql -d "$DB"',
+            "cat dump.sql | docker run -i --rm pg psql -d app",
+            'cat dump.sql | docker run -i --rm --entrypoint psql pg -d "$DB"',
+        ],
+    )
+    def test_develop_refuses_psql_in_a_fresh_container(self, command: str) -> None:
+        assert _message(command=command) == DIRECT_PSQL_MSG
 
 
 class TestMoreShells:
