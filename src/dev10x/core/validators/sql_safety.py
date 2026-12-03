@@ -726,7 +726,7 @@ def _script_commands(*, segment: CommandSegment) -> list[str]:
 # A payload that reaches a runner's stdin (GH-2010): `echo psql | bash`,
 # `ssh db01 <<'EOF'`, `echo psql | xargs tmux send-keys -l`. The probe
 # only gates the structured read below, so an over-match costs one pass.
-_STDIN_FEED_RE = re.compile(r"\||<<")
+_STDIN_FEED_RE = re.compile(r"\||<<|>\(")
 _STDIN_READER_PROBE = ProgramProbe.for_program(
     program="|".join(sorted(re.escape(name) for name in STDIN_READER_NAMES if name != "."))
 )

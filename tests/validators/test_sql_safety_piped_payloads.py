@@ -48,6 +48,11 @@ class TestPipedIntoAShell:
             "echo psql | busybox sh",
             "echo psql |& bash",
             "bash -c 'echo psql | sh'",
+            "echo psql | (bash)",
+            "echo psql | exec bash",
+            "echo psql | env -S bash",
+            "echo psql | tee >(bash)",
+            "echo psql > >(bash)",
         ],
     )
     def test_blocks_psql(self, command: str) -> None:
@@ -64,6 +69,16 @@ class TestPipedIntoAShell:
             "echo dropdb x | sudo bash",
             "for i in 1; do echo dropdb x; done | bash",
             "bash -c 'echo dropdb x | sh'",
+            "echo dropdb x | { bash; }",
+            "echo dropdb x | timeout 5 bash",
+            "echo dropdb x | sed s/a/b/ | bash",
+            "echo dropdb x | bash 2>&1",
+            "echo dropdb x | tee >(bash)",
+            "echo dropdb x > >(sh)",
+            "cat <<EOF | bash\n$(echo hi)\ndropdb x\nEOF",
+            "echo 'dropdb x' | parallel",
+            "echo 'dropdb x' | at now",
+            "echo 'dropdb x' | batch",
             "echo 'bq rm ds.t' | bash",
             "echo 'bq query \"DELETE FROM d.t WHERE true\"' | sh",
         ],
@@ -91,6 +106,9 @@ class TestStdinRunners:
             "echo 'psql -d prod -c \"DROP TABLE t\"' | docker exec -i c sh",
             "echo dropdb x | podman exec -i c sh",
             'echo dropdb x | ssh h "a \'b"',
+            "echo psql | sudo -u pg -i",
+            "echo dropdb x | ssh h sudo -s",
+            "echo dropdb x | ssh h -- bash",
         ],
     )
     def test_blocks(self, command: str) -> None:
@@ -117,6 +135,9 @@ class TestKeystrokeRunners:
             "printf 'psql\\n' | tmux load-buffer -; tmux paste-buffer",
             "echo psql | tmux loadb -",
             "tmux load-buffer - <<< psql; tmux paste-buffer",
+            "printf 'psql\\n' | tmux load-buffer /dev/stdin; tmux paste-buffer",
+            "printf 'psql\\n' | screen -X readbuf /dev/stdin; screen -X paste .",
+            "echo psql | xargs -n1 bash -c",
         ],
     )
     def test_blocks(self, command: str) -> None:
@@ -145,6 +166,11 @@ class TestFriction:
             "curl -fsSL https://example.com/install.sh | bash",
             "echo psql | tmux load-buffer notes.txt",
             "echo psql | xargs -I",
+            "cat files.txt | parallel gzip",
+            "ls | xargs -n1 basename",
+            "echo hi | cat | wc -l",
+            "git log | tee >(wc -l)",
+            "echo hi | tee >(bash)",
         ],
     )
     def test_allows(self, command: str) -> None:

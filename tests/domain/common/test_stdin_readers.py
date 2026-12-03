@@ -35,6 +35,11 @@ class TestReadsStdinScript:
             ["kubectl", "exec", "-i", "pod", "--", "bash"],
             ["tmux", "load-buffer", "-"],
             ["tmux", "loadb", "-"],
+            ["tmux", "load-buffer", "/dev/stdin"],
+            ["screen", "-X", "readbuf", "/dev/stdin"],
+            ["at", "now"],
+            ["batch"],
+            ["parallel"],
         ],
     )
     def test_true(self, parts: list[str]) -> None:
@@ -52,6 +57,8 @@ class TestReadsStdinScript:
             ["docker", "ps"],
             ["tmux", "load-buffer", "notes.txt"],
             ["tmux", "send-keys", "-"],
+            ["screen", "-X", "readbuf", "/tmp/payload"],
+            ["screen", "-X", "paste", "-"],
         ],
     )
     def test_false(self, parts: list[str]) -> None:
@@ -101,6 +108,7 @@ class TestStdinProducerRange:
             ("ls; { echo a; echo b; } | bash", 3, [0, 1, 2]),
             ("for i in 1; do echo a; done | bash", 2, [0, 1]),
             ("echo a; bash", 1, []),
+            ("echo a | tee >(bash)", 2, [0, 1]),
         ],
     )
     def test_reads_back_to_the_pipeline_start(
