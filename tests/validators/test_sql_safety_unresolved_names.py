@@ -345,6 +345,21 @@ class TestUnresolvedNestedOpeners:
             "$( $(:) )",
             "${u}",
             "$(case x in a) :;; esac)",
+            "# )",
+            "`case x in a) :;; esac`",
+            "# ;",
+            "# &",
+            "# |",
+            "# <",
+            "`:;`",
+            "`:&`",
+            "`:|`",
+            "`:<x`",
+            "x\\",
+            'x"$u"',
+            '"`:`"',
+            "x>y",
+            "{x}",
         ],
     )
     def test_blocks_createuser_poc(self, opener: str) -> None:
@@ -362,6 +377,10 @@ class TestUnresolvedNestedOpeners:
             "x=${u:-${v}\ndo\n}",
             "a=(\ndo",
             "x=${u:-\ndo",
+            "a=( # )\ndo\n)",
+            "a=(`case x in a) :;; esac`\ndo\n)",
+            "a=( x; )\ndo\n)",
+            'a=( "$(:)"\ndo\n)',
         ],
     )
     def test_keeps_keywords_after_a_nested_opener(self, command: str) -> None:
@@ -375,6 +394,8 @@ class TestUnresolvedNestedOpeners:
             # A path ending in `/` names a directory: a file there cannot run.
             "read p <<< /usr/bin/dropdb; $p/ x",
             "a=(x)\nfor t in ruff mypy; do $t src; done",
+            "a=(x-1 'k z' \"m n\" [k]=v.yml)\nfor t in ruff mypy; do $t src; done",
+            "x=${u:-a/b.c}; for t in ruff mypy; do $t src; done",
         ],
     )
     def test_allows(self, command: str) -> None:

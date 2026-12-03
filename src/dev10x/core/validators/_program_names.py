@@ -90,6 +90,10 @@ _COMMAND_SEPARATORS = frozenset(";&|\n")
 # newline separates data, not commands. Keyed by (char, previous char),
 # valued by the closer.
 _DATA_OPENERS = {("(", "="): ")", ("{", "$"): "}"}
+# An allowlist: `#`, a backtick, `$`, `\`, a bracket or an operator in
+# data may end it early or hold a command, so it stops all blanking.
+_PLAIN_DATA_CHARS = frozenset("_-.,/:=+@%!?*^~[]'\"")
+_DOUBLE_QUOTED_ACTIVE = frozenset("$`\\")
 _HEREDOC_RE = re.compile(r"<<(?!<)")
 
 _GLOB_CHARS_RE = re.compile(r"[?*\[]")
@@ -274,9 +278,10 @@ def _without_keywords(*, command: str) -> str:
     ``x\\;do`` keeps its letters. So does a newline inside an array
     ``a=(…)`` or a parameter expansion ``${…}``, where a line is data.
 
-    A bracket nested in such data (``$(:)``, ``$((1))``, ``(x)``, a
-    ``case`` pattern's ``)``) could end it early, and one left open
-    leaves its extent unknown: either way nothing is blanked.
+    Data holding anything but plain words, blanks and simple quoted
+    strings (a substitution, a comment, a nested bracket, an operator)
+    may end early, and data left open has no known extent: either way
+    nothing is blanked.
     """
     kept: list[str] = []
     quote = ""
@@ -292,6 +297,8 @@ def _without_keywords(*, command: str) -> str:
             at_command = False
             continue
         char = command[index]
+        if closer and not _plain_data(char=char, quote=quote, closer=closer):
+            return command
         escaped = char == "\\" and quote != "'"
         step = 2 if escaped else 1
         kept.append(command[index : index + step])
@@ -304,8 +311,6 @@ def _without_keywords(*, command: str) -> str:
             continue
         if char in "'\"":
             quote = "$'" if char == "'" and previous == "$" else char
-        elif closer and (char == "(" or (char, previous) in _DATA_OPENERS):
-            return command
         elif closer and char == closer:
             closer = ""
         elif (char, previous) in _DATA_OPENERS:
@@ -313,6 +318,15 @@ def _without_keywords(*, command: str) -> str:
         previous = char
         at_command = char in _COMMAND_SEPARATORS and not closer
     return command if closer else "".join(kept)
+
+
+def _plain_data(*, char: str, quote: str, closer: str) -> bool:
+    """Whether ``char`` keeps array or ``${…}`` data plainly delimited."""
+    if quote == "'":
+        return True
+    if quote:
+        return char not in _DOUBLE_QUOTED_ACTIVE
+    return char.isalnum() or char.isspace() or char in _PLAIN_DATA_CHARS or char == closer
 
 
 def _literal_tail(*, word: str) -> str:
