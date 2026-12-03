@@ -28,6 +28,7 @@ from dev10x.core.db_script import db_script
 from dev10x.core.domain import HookInput, HookResult
 from dev10x.core.domain.common.bash_tokens import (
     ANY_CASE_ENV_VAR_RE,
+    STDIN_READER_NAMES,
     SUBSTITUTION_WORD,
     CommandSegment,
     CommandTooComplexError,
@@ -38,14 +39,17 @@ from dev10x.core.domain.common.bash_tokens import (
     command_segments,
     command_units,
     git_exec_commands,
+    inline_stdin_texts,
     nested_commands,
     process_substitution_bodies,
+    reads_stdin_script,
     runner_commands,
     runs_script_output,
     screen_budget,
     shell_command_strings,
     shell_stdin_scripts,
     split_tokens,
+    stdin_producer_range,
     strip_command_wrappers,
     substitution_bodies,
     substitution_spans,
@@ -53,6 +57,7 @@ from dev10x.core.domain.common.bash_tokens import (
     typed_stream,
     typed_streams,
     without_shell_quoting,
+    xargs_command,
 )
 from dev10x.core.domain.common.result import ErrorResult
 from dev10x.core.domain.profile_tier import ProfileTier
@@ -632,6 +637,18 @@ def _cap_fallback(*, text: str) -> None:
 
 
 @dataclass
+class _StdinBudget:
+    """Characters the stdin payloads of one check may copy (GH-2010)."""
+
+    chars: int = 0
+
+    def charge(self, *, size: int) -> None:
+        self.chars += size
+        if self.chars > _MAX_LEXED_CHARS:
+            raise _TooComplexError("stdin payloads too long to read")
+
+
+@dataclass
 class _WalkBudget:
     """Units and characters one DX004 check has expanded so far.
 
@@ -641,6 +658,7 @@ class _WalkBudget:
     units: int = 0
     chars: int = 0
     screen: ExpansionBudget = field(default_factory=screen_budget)
+    stdin: _StdinBudget = field(default_factory=_StdinBudget)
 
     def charge(self, *, text: str, depth: int) -> None:
         self.units += 1
@@ -705,6 +723,122 @@ def _script_commands(*, segment: CommandSegment) -> list[str]:
     ]
 
 
+# A payload that reaches a runner's stdin (GH-2010): `echo psql | bash`,
+# `ssh db01 <<'EOF'`, `echo psql | xargs tmux send-keys -l`. The probe
+# only gates the structured read below, so an over-match costs one pass.
+_STDIN_FEED_RE = re.compile(r"\||<<")
+_STDIN_READER_PROBE = ProgramProbe.for_program(
+    program="|".join(sorted(re.escape(name) for name in STDIN_READER_NAMES if name != "."))
+)
+_DOT_SOURCER_RE = re.compile(r"(?:^|[\s|;&(])\.\s")
+# printf and `echo -e` turn these into a line break or blank.
+_LITERAL_BREAK_RE = re.compile(r"\\[nrt]")
+
+
+def _may_feed_stdin(*, command: str) -> bool:
+    return bool(_STDIN_FEED_RE.search(command)) and (
+        _STDIN_READER_PROBE.found_in(command=command) or bool(_DOT_SOURCER_RE.search(command))
+    )
+
+
+def _may_feed_psql_letters(*, command: str) -> bool:
+    """A stdin payload that may spell psql only by its letters:
+    ``printf 'p%sql' s | bash`` (GH-2010)."""
+    return _PSQL_LETTERS <= set(command) and _may_feed_stdin(command=command)
+
+
+def _producer_texts(*, segment: CommandSegment) -> list[str]:
+    """What a producer may print: each operand, all of them joined, and the
+    heredoc or here-string it reads (``cat <<'EOF' | sh``)."""
+    operands = list(segment.argv[1:])
+    return [
+        *operands,
+        *(_LITERAL_BREAK_RE.sub("\n", operand) for operand in operands if "\\" in operand),
+        " ".join(operands),
+        *inline_stdin_texts(segment=segment),
+    ]
+
+
+def _stdin_readings(*, segment: CommandSegment) -> list[list[str]]:
+    parts = list(segment.argv)
+    kept = _without_unskipped_assignments(parts=parts)
+    return [parts, kept] if len(kept) != len(parts) else [parts]
+
+
+def _stdin_payloads(
+    *, unit: str, segments: tuple[CommandSegment, ...], budget: _StdinBudget
+) -> list[tuple[str, bool]]:
+    """``(text, opaque)`` units for what each stdin reader in ``unit`` runs.
+
+    A shell, ``source``, ``ssh``, ``su``, ``sudo -s``, a container's
+    ``exec`` and ``tmux load-buffer -`` run their input, so the producers'
+    operands and heredocs are read as a script, and their whole text by
+    its letters, as ``bash <(…)`` is. xargs appends the input's words to
+    its command, so that command is read with them (GH-2010).
+    """
+    if not _may_feed_stdin(command=unit):
+        return []
+    payloads: list[tuple[str, bool]] = []
+    for index, segment in enumerate(segments):
+        readings = _stdin_readings(segment=segment)
+        reads_script = any(reads_stdin_script(parts=reading) for reading in readings)
+        xargs = [found for reading in readings if (found := xargs_command(parts=reading))]
+        if not reads_script and not xargs:
+            continue
+        span = stdin_producer_range(segments=segments, index=index, command=unit)
+        budget.charge(size=len(span))
+        producers = [segments[position] for position in span]
+        fed = inline_stdin_texts(segment=segment)
+        added = len(payloads)
+        if reads_script:
+            payloads.append(("\n".join(_script_lines(producers=producers, fed=fed)), False))
+            if producers:
+                payloads.append((_printed_text(producers=producers), True))
+        if xargs:
+            payloads.extend(_xargs_payloads(xargs=xargs, producers=producers, fed=fed))
+        budget.charge(size=sum(len(text) for text, _ in payloads[added:]))
+    return payloads
+
+
+def _script_lines(*, producers: list[CommandSegment], fed: list[str]) -> list[str]:
+    return [
+        *(text for producer in producers for text in _producer_texts(segment=producer)),
+        *fed,
+    ]
+
+
+def _printed_text(*, producers: list[CommandSegment]) -> str:
+    return "\n".join(
+        "\n".join([shlex.join(producer.argv), *inline_stdin_texts(segment=producer)])
+        for producer in producers
+    )
+
+
+def _xargs_payloads(
+    *,
+    xargs: list[tuple[list[str], str]],
+    producers: list[CommandSegment],
+    fed: list[str],
+) -> list[tuple[str, bool]]:
+    """xargs's command with the input's words appended, with the input as
+    one word (``-0``, ``-d``), and with it put where ``-I`` says."""
+    texts = [
+        *(operand for producer in producers for operand in producer.argv[1:]),
+        *(text for producer in producers for text in inline_stdin_texts(segment=producer)),
+        *fed,
+    ]
+    words = [word for text in texts for word in _LITERAL_BREAK_RE.sub(" ", text).split()]
+    line = " ".join(words)
+    payloads: list[tuple[str, bool]] = []
+    for command, replace_string in xargs:
+        payloads.append((shlex.join([*command, *words]), False))
+        payloads.append((shlex.join([*command, line]), False))
+        if replace_string:
+            replaced = [word.replace(replace_string, line) for word in command]
+            payloads.append((shlex.join(replaced), False))
+    return payloads
+
+
 def _psql_units(*, command: str, budget: _WalkBudget) -> Iterator[_PsqlUnit]:
     """Every unit ``command`` runs, with its segments (``None`` if untokenizable).
 
@@ -732,6 +866,12 @@ def _psql_units(*, command: str, budget: _WalkBudget) -> Iterator[_PsqlUnit]:
             yield _PsqlUnit(text=unit, segments=None, opaque=opaque)
             continue
         yield _PsqlUnit(text=unit, segments=segments, opaque=opaque)
+        pending.extend(
+            (text, fed_opaque, child)
+            for text, fed_opaque in _stdin_payloads(
+                unit=unit, segments=segments, budget=budget.stdin
+            )
+        )
         pending.extend(
             (stream.command, stream.opaque, child)
             for stream in typed_stream(
@@ -1656,6 +1796,7 @@ def _walk_verdict(*, command: str, word_rule: _WordRule, budget: _WalkBudget) ->
         or _KEYSTROKE_RUNNER_PROBE.found_in(command=command)
         or _SUBSTITUTED_VALUE_RE.search(command)
         or _runs_substitution(command=command)
+        or _may_feed_psql_letters(command=command)
     ):
         return None
     segmented: dict[str, list[tuple[str, ...]]] = {}
@@ -1727,6 +1868,7 @@ class SqlSafetyValidator(ValidatorBase):
             or _KEYSTROKE_RUNNER_PROBE.found_in(command=cmd)
             or bool(_SUBSTITUTED_VALUE_RE.search(cmd))
             or _runs_substitution(command=cmd)
+            or _may_feed_psql_letters(command=cmd)
         )
 
     def validate(self, inp: HookInput) -> HookResult | None:
@@ -1785,9 +1927,11 @@ class SqlSafetyValidator(ValidatorBase):
             # hold such an assignment pays for it. The streams above stay
             # on the shared units, since more typing units would skip the
             # reordered replays.
+            # So does a payload on a runner's stdin: `echo dropdb x | bash`.
             walked = (
                 tuple(unit for unit, _ in _walked_units(command=command))
                 if _UNSKIPPED_ASSIGNMENT_HINT_RE.search(command)
+                or _may_feed_stdin(command=command)
                 else ()
             )
             binary = next(

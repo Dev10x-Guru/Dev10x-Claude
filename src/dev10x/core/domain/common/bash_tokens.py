@@ -1531,6 +1531,7 @@ _TMUX_ALIASES = {
     "respawnw": "respawn-window",
     "run": "run-shell",
     "setb": "set-buffer",
+    "loadb": "load-buffer",
     "pasteb": "paste-buffer",
     "popup": "display-popup",
     "if": "if-shell",
@@ -2333,6 +2334,128 @@ def shell_stdin_scripts(*, segment: CommandSegment) -> list[str]:
     """
     if not runs_script_output(parts=list(segment.argv)):
         return []
+    return inline_stdin_texts(segment=segment)
+
+
+def runs_script_output(*, parts: list[str]) -> bool:
+    """True when ``parts`` runs a shell or ``source``, which may read a script
+    from a process substitution: ``source <(…)``, ``bash <(…)`` (GH-2005)."""
+    words = _shell_words(parts=parts)
+    return bool(words) and _program_name(word=words[0]) in _SHELLS | _SCRIPT_SOURCERS
+
+
+# Runners that run what reaches their stdin (GH-2010): a login or remote
+# shell (`ssh h`, `su app`, `docker exec -i c sh`), a shell `sudo -s`
+# starts, and `tmux load-buffer -`, whose buffer `paste-buffer` types.
+_STDIN_SHELL_RUNNERS = frozenset({"ssh"}) | _SU_RUNNERS
+_STDIN_SHELL_WRAPPERS = frozenset({"sudo", "doas"})
+_CONTAINER_EXEC = "exec"
+_TMUX_LOAD_BUFFER = "load-buffer"
+_STDIN_PATH = "-"
+_XARGS = "xargs"
+_XARGS_DEFAULT_COMMAND = ("echo",)
+# `-I R`, `-IR`, `-i` / `-iR` and `--replace[=R]` put each input line
+# where R sits; R defaults to `{}`.
+_XARGS_REPLACE_VALUE_OPTION = "-I"
+_XARGS_REPLACE_OPTIONS = frozenset({"-i", "--replace"})
+_XARGS_LONG_REPLACE = "--replace="
+_XARGS_SHORT_REPLACE_PREFIXES = ("-I", "-i")
+_XARGS_DEFAULT_REPLACE = "{}"
+# A pipe right after a group or compound closer: the segments do not
+# record where the group opened.
+_GROUP_BEFORE_PIPE_RE = re.compile(r"(?:[)}]|\b(?:done|fi|esac))\s*\|")
+STDIN_READER_NAMES = (
+    _SHELLS
+    | _SCRIPT_SOURCERS
+    | _STDIN_SHELL_RUNNERS
+    | _STDIN_SHELL_WRAPPERS
+    | _CONTAINER_CLIS
+    | {_BUSYBOX, _XARGS, "tmux"}
+)
+
+
+def reads_stdin_script(*, parts: list[str], budget: ExpansionBudget | None = None) -> bool:
+    """True when ``parts`` runs what arrives on its stdin (GH-2010).
+
+    ``echo psql | bash`` and ``ssh db01 <<'EOF'`` run their input as a
+    script, and ``printf psql | tmux load-buffer -`` makes it keystrokes.
+    ``ssh``, ``su`` and a container's ``exec`` count when they start a
+    shell: with no command, or with one that reads its stdin in turn
+    (``ssh h 'cd /; bash'``). A command handed to another program
+    (``ssh h mysql``, ``docker exec -i c psql``) feeds it data, not a
+    script. A command that cannot be split reads its stdin; each nested
+    command is charged to ``budget``, which raises
+    :class:`CommandTooComplexError` past :data:`MAX_NESTED_UNITS` commands
+    or :data:`MAX_NESTED_CHARS` characters.
+    """
+    if runs_script_output(parts=parts):
+        return True
+    program, stages = _wrapper_walk(parts=parts)
+    if not program:
+        return any(_program_name(word=stage[0]) in _STDIN_SHELL_WRAPPERS for stage in stages)
+    name = _program_name(word=program[0])
+    if name == "ssh":
+        nested = [_ssh_command(parts=program)]
+    elif name in _SU_RUNNERS:
+        nested = [_su_command(parts=program)]
+    elif name in _CONTAINER_CLIS and _CONTAINER_EXEC in program[1:]:
+        nested = _container_commands(parts=program)
+    elif name == "tmux":
+        return _STDIN_PATH in program[1:] and any(
+            tmux_command_name(token=word) == _TMUX_LOAD_BUFFER for word in program[1:]
+        )
+    else:
+        return False
+    if budget is None:
+        budget = ExpansionBudget()
+    return any(_command_reads_stdin(command=command, budget=budget) for command in nested)
+
+
+def _command_reads_stdin(*, command: str, budget: ExpansionBudget) -> bool:
+    """A runner's nested command starts a shell on its stdin: none given,
+    or any of its segments reads its stdin."""
+    budget.charge(size=len(command))
+    if not command.strip():
+        return True
+    try:
+        segments = command_segments(command=command)
+    except UntokenizableCommandError:
+        return True
+    return any(reads_stdin_script(parts=list(segment.argv), budget=budget) for segment in segments)
+
+
+def xargs_command(*, parts: list[str]) -> tuple[list[str], str] | None:
+    """The argv ``xargs`` in ``parts`` runs, and its replace-string (GH-2010).
+
+    xargs appends the words on its stdin to that argv, or puts each input
+    line where the ``-I`` string sits. ``None`` when ``parts`` runs no
+    xargs; the replace-string is empty without ``-I``/``-i``/``--replace``.
+    """
+    program, stages = _wrapper_walk(parts=parts)
+    for index, stage in enumerate(stages):
+        if _program_name(word=stage[0]) != _XARGS:
+            continue
+        rest = stages[index + 1] if index + 1 < len(stages) else program
+        options = stage[1 : len(stage) - len(rest)]
+        return list(rest or _XARGS_DEFAULT_COMMAND), _xargs_replace_string(options=options)
+    return None
+
+
+def _xargs_replace_string(*, options: list[str]) -> str:
+    for idx, word in enumerate(options):
+        if word == _XARGS_REPLACE_VALUE_OPTION:
+            return options[idx + 1] if idx + 1 < len(options) else ""
+        if word in _XARGS_REPLACE_OPTIONS:
+            return _XARGS_DEFAULT_REPLACE
+        if word.startswith(_XARGS_LONG_REPLACE):
+            return word[len(_XARGS_LONG_REPLACE) :] or _XARGS_DEFAULT_REPLACE
+        if word.startswith(_XARGS_SHORT_REPLACE_PREFIXES):
+            return word[2:]
+    return ""
+
+
+def inline_stdin_texts(*, segment: CommandSegment) -> list[str]:
+    """The heredoc bodies and here-strings ``segment`` reads on stdin."""
     return [
         redirect.target
         if redirect.operator.lstrip("0123456789") == _HERE_STRING_OPERATOR
@@ -2342,11 +2465,25 @@ def shell_stdin_scripts(*, segment: CommandSegment) -> list[str]:
     ]
 
 
-def runs_script_output(*, parts: list[str]) -> bool:
-    """True when ``parts`` runs a shell or ``source``, which may read a script
-    from a process substitution: ``source <(…)``, ``bash <(…)`` (GH-2005)."""
-    words = _shell_words(parts=parts)
-    return bool(words) and _program_name(word=words[0]) in _SHELLS | _SCRIPT_SOURCERS
+def stdin_producer_range(*, segments: Sequence[CommandSegment], index: int, command: str) -> range:
+    """Indexes of the segments whose output reaches ``segments[index]`` (GH-2010).
+
+    The walk goes back over pipes and over the substitution bodies that
+    sit between a command and its pipe (``echo $(date) psql | bash``).
+    After a group or compound closer (``{ a; b; } | bash``) it cannot tell
+    where the group opened, so every earlier segment counts: over-reading
+    only judges more text. Empty when the segment is not piped.
+    """
+    if not segments[index].is_piped:
+        return range(0)
+    if _GROUP_BEFORE_PIPE_RE.search(command):
+        return range(index)
+    start = index
+    while start > 0 and (
+        segments[start].is_piped or segments[start].opener in _SUBSTITUTION_OPENERS
+    ):
+        start -= 1
+    return range(start, index)
 
 
 def process_substitution_bodies(command: str) -> list[str]:
