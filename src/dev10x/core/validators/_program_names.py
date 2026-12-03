@@ -48,6 +48,8 @@ _ASSIGNMENT_RE = re.compile(r"(?<![\w$])([A-Za-z_][A-Za-z0-9_]*)(\+?)=([^\s;&|()
 # `${p:=b}` and `${p=b}` assign when p is unset.
 _DEFAULT_ASSIGNMENT_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*):?=([^}\s$]*)\}")
 _REFERENCE_RE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
+# `a=$b; ${a}q` runs `$b` then `q`: braced, so `$bq` never reads as one name.
+_BARE_REFERENCE_RE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)")
 _UNSET = frozenset({""})
 _MAX_VALUES = 16
 _MAX_CANDIDATES = 16
@@ -399,7 +401,8 @@ def _expansions(
         if not budget.spend():
             return None
         text = literals[0] + "".join(
-            value + literal for value, literal in zip(combination, literals[1:], strict=True)
+            _BARE_REFERENCE_RE.sub(r"${\1}", value) + literal
+            for value, literal in zip(combination, literals[1:], strict=True)
         )
         nested = _expansions(word=text, values=values, budget=budget, depth=depth + 1)
         if nested is None:
