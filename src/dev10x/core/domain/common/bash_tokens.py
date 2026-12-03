@@ -2356,6 +2356,11 @@ _STDIN_SHELL_WRAPPERS = frozenset({"sudo", "doas"})
 _STDIN_SCRIPT_PROGRAMS = frozenset({"at", "batch", "parallel", "expect"})
 _EXEC_CLIS = _CONTAINER_CLIS | {"lxc", "incus", "crictl"}
 _CONTAINER_EXEC = "exec"
+_EXEC_VALUE_OPTIONS = frozenset(
+    {"-u", "--user", "-w", "--workdir", "-e", "--env", "--env-file", "--detach-keys"}
+    | {"-c", "--container", "-n", "--namespace", "--context", "--timeout"}
+    | {"--group", "--cwd", "--mode"}
+)
 _SSHPASS = "sshpass"
 _SSHPASS_VALUE_OPTIONS = frozenset({"-f", "-d", "-p", "-P"})
 _AUTOSSH_VALUE_OPTIONS = frozenset({"-M"})
@@ -2431,10 +2436,30 @@ def reads_stdin_script(*, parts: list[str], budget: ExpansionBudget | None = Non
     if name == _SSHPASS:
         rest = program[_skip_options(parts=program, idx=1, value_options=_SSHPASS_VALUE_OPTIONS) :]
         return bool(rest) and reads_stdin_script(parts=rest, budget=budget)
+    if name in _EXEC_CLIS and _CONTAINER_EXEC in program[1:]:
+        # Every suffix is only a candidate command, so an expanded word
+        # among them may be an argument (`psql -d "$DB"`); only the
+        # command slot fails closed.
+        return _runs_computed_program(parts=_container_command(parts=program)) or any(
+            _command_reads_stdin(command=command, budget=budget, judge_computed=False)
+            for command in _container_commands(parts=program)
+        )
     nested = _runner_commands(name=name, program=program)
     if nested is None:
         return False
     return any(_command_reads_stdin(command=command, budget=budget) for command in nested)
+
+
+def _container_command(*, parts: list[str]) -> list[str]:
+    """The argv in a container CLI's command slot: after ``--``, or after
+    ``exec``, its options and the container name."""
+    if "--" in parts:
+        return parts[parts.index("--") + 1 :]
+    idx = _skip_options(
+        parts=parts, idx=parts.index(_CONTAINER_EXEC) + 1, value_options=_EXEC_VALUE_OPTIONS
+    )
+    idx = _skip_options(parts=parts, idx=idx + 1, value_options=_EXEC_VALUE_OPTIONS)
+    return parts[idx:]
 
 
 def _runner_commands(*, name: str, program: list[str]) -> list[str] | None:
@@ -2452,8 +2477,6 @@ def _runner_commands(*, name: str, program: list[str]) -> list[str] | None:
         return [_ssh_command(parts=program)]
     if name in _SU_RUNNERS:
         return [_su_command(parts=program)]
-    if name in _EXEC_CLIS and _CONTAINER_EXEC in program[1:]:
-        return _container_commands(parts=program)
     if name == "machinectl":
         return _machinectl_commands(parts=program)
     if name == _SCRIPT_PROGRAM:
@@ -2514,7 +2537,9 @@ def _loads_buffer_from_stdin(*, stage: list[str]) -> bool:
     return name == "screen" and _SCREEN_READBUF in words
 
 
-def _command_reads_stdin(*, command: str, budget: ExpansionBudget) -> bool:
+def _command_reads_stdin(
+    *, command: str, budget: ExpansionBudget, judge_computed: bool = True
+) -> bool:
     """A runner's nested command starts a shell on its stdin: none given,
     a computed program (``ssh h "$SHELL"``), or any of its segments
     reads its stdin."""
@@ -2526,7 +2551,7 @@ def _command_reads_stdin(*, command: str, budget: ExpansionBudget) -> bool:
     except UntokenizableCommandError:
         return True
     return any(
-        _runs_computed_program(parts=list(segment.argv))
+        (judge_computed and _runs_computed_program(parts=list(segment.argv)))
         or reads_stdin_script(parts=list(segment.argv), budget=budget)
         for segment in segments
     )
