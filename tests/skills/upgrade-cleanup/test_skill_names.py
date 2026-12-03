@@ -16,7 +16,6 @@ import pytest
 from dev10x.core.domain.common.result import ErrorResult, SuccessResult
 from dev10x.core.domain.deprecations import REGISTER
 from dev10x.core.domain.file_locks import LockTimeoutError
-from dev10x.core.plugin_map import load_plugin_map
 from dev10x.core.skills.upgrade_cleanup import skill_names
 from dev10x.core.skills.upgrade_cleanup.skill_names import (
     SKILL_NAME_ALIASES,
@@ -147,6 +146,11 @@ class TestMigrateUserConfigs:
         assert isinstance(result, ErrorResult)
         assert result.error.endswith("friction.yaml: lock held. Please try again.")
 
+    def test_empty_shipped_table_reports_nothing_to_migrate(self, config_home: Path) -> None:
+        result = migrate_user_configs(config_home=config_home, dry_run=False)
+
+        assert result == SuccessResult(value=[])
+
 
 class TestAliasResolution:
     @pytest.mark.parametrize(
@@ -164,336 +168,6 @@ class TestAliasResolution:
         assert resolve_skill_alias(name="dev10x:afk") == "dev10x:afk"
 
 
-MOVED_TO_COMM_IN_GH_1567 = (
-    "bus",
-    "gchat",
-    "gog",
-    "overwatch",
-    "slack",
-    "slack-setup",
-    "voice-channel",
-)
-
-
-class TestCommExtractionAliases:
-    @pytest.mark.parametrize("skill", MOVED_TO_COMM_IN_GH_1567)
-    def test_old_name_resolves_to_the_comm_plugin(self, skill: str) -> None:
-        assert resolve_skill_alias(name=f"dev10x:{skill}") == f"dev10x-comm:{skill}"
-
-    def test_every_moved_skill_keeps_its_old_name_as_an_alias(self) -> None:
-        plugin_map = load_plugin_map()
-
-        assert {(alias.old, alias.new) for alias in SKILL_NAME_ALIASES} == {
-            (f"dev10x:{skill}", f"{plugin_map.plugin_names[key]}:{skill}")
-            for key in ("comm", "teach", "tasks", "scoping", "coding")
-            for skill in plugin_map.plugins[key]
-        }
-
-    def test_rewrites_a_moved_name_in_a_user_playbook(self) -> None:
-        assert migrate_text(
-            text="steps:\n  - skill: dev10x:slack\n", aliases=SKILL_NAME_ALIASES
-        ) == (
-            "steps:\n  - skill: dev10x-comm:slack\n",
-            1,
-        )
-
-    def test_sends_a_name_that_shares_a_prefix_to_its_own_plugin(self) -> None:
-        text = "skill: dev10x:slack-review-request\n"
-
-        assert migrate_text(text=text, aliases=SKILL_NAME_ALIASES) == (
-            "skill: dev10x-coding:slack-review-request\n",
-            1,
-        )
-
-    @pytest.fixture
-    def migrated_home(self, tmp_path: Path) -> Path:
-        home = tmp_path / "config-home"
-        (home / "playbooks").mkdir(parents=True)
-        (home / "friction.yaml").write_text("defaults:\n  notify: dev10x:gchat\n")
-        (home / "playbooks" / "work-on.yaml").write_text(
-            "steps:\n  - skill: dev10x:slack\n  - skill: dev10x:slack-review-request\n"
-        )
-        result = migrate_user_configs(config_home=home, dry_run=False)
-        assert isinstance(result, SuccessResult)
-        return home
-
-    def test_shipped_table_migrates_a_temp_config_home(self, migrated_home: Path) -> None:
-        assert _texts(home=migrated_home) == {
-            "friction.yaml": "defaults:\n  notify: dev10x-comm:gchat\n",
-            "playbooks/work-on.yaml": (
-                "steps:\n  - skill: dev10x-comm:slack\n"
-                "  - skill: dev10x-coding:slack-review-request\n"
-            ),
-        }
-
-
-MOVED_TO_TEACH_IN_GH_1568 = (
-    "audit-file",
-    "context-audit",
-    "memory-maintenance",
-    "skill-audit",
-    "skill-audit-queue",
-    "skill-create",
-    "skill-index",
-)
-
-
-class TestTeachExtractionAliases:
-    @pytest.mark.parametrize("skill", MOVED_TO_TEACH_IN_GH_1568)
-    def test_old_name_resolves_to_the_teach_plugin(self, skill: str) -> None:
-        assert resolve_skill_alias(name=f"dev10x:{skill}") == f"dev10x-teach:{skill}"
-
-    def test_rewrites_a_name_and_its_longer_sibling_separately(self) -> None:
-        text = "skills:\n  - dev10x:skill-audit\n  - dev10x:skill-audit-queue\n"
-
-        assert migrate_text(text=text, aliases=SKILL_NAME_ALIASES) == (
-            "skills:\n  - dev10x-teach:skill-audit\n  - dev10x-teach:skill-audit-queue\n",
-            2,
-        )
-
-    def test_leaves_a_core_name_that_shares_a_prefix(self) -> None:
-        text = "skill: dev10x:skill-prune\n"
-
-        assert migrate_text(text=text, aliases=SKILL_NAME_ALIASES) == (text, 0)
-
-    @pytest.fixture
-    def migrated_home(self, tmp_path: Path) -> Path:
-        home = tmp_path / "config-home"
-        (home / "playbooks").mkdir(parents=True)
-        (home / "friction.yaml").write_text("defaults:\n  audit: dev10x:skill-audit\n")
-        (home / "playbooks" / "fanout.yaml").write_text(
-            "steps:\n  - skill: dev10x:skill-audit-queue\n  - skill: dev10x:skill-prune\n"
-        )
-        result = migrate_user_configs(config_home=home, dry_run=False)
-        assert isinstance(result, SuccessResult)
-        return home
-
-    def test_shipped_table_migrates_a_temp_config_home(self, migrated_home: Path) -> None:
-        assert _texts(home=migrated_home) == {
-            "friction.yaml": "defaults:\n  audit: dev10x-teach:skill-audit\n",
-            "playbooks/fanout.yaml": (
-                "steps:\n  - skill: dev10x-teach:skill-audit-queue\n"
-                "  - skill: dev10x:skill-prune\n"
-            ),
-        }
-
-
-MOVED_TO_TASKS_IN_GH_1569 = (
-    "park",
-    "park-discover",
-    "park-remind",
-    "park-todo",
-    "plan-sync",
-    "reflect",
-    "session-tasks",
-    "session-wrap-up",
-)
-
-
-class TestTasksExtractionAliases:
-    @pytest.mark.parametrize("skill", MOVED_TO_TASKS_IN_GH_1569)
-    def test_old_name_resolves_to_the_tasks_plugin(self, skill: str) -> None:
-        assert resolve_skill_alias(name=f"dev10x:{skill}") == f"dev10x-tasks:{skill}"
-
-    def test_rewrites_park_and_its_longer_siblings_separately(self) -> None:
-        text = "skills:\n  - dev10x:park\n  - dev10x:park-todo\n  - dev10x:park-discover\n"
-
-        assert migrate_text(text=text, aliases=SKILL_NAME_ALIASES) == (
-            "skills:\n  - dev10x-tasks:park\n  - dev10x-tasks:park-todo\n"
-            "  - dev10x-tasks:park-discover\n",
-            3,
-        )
-
-    def test_leaves_a_core_name_that_shares_a_prefix(self) -> None:
-        text = "skill: dev10x:session-config-seed\n"
-
-        assert migrate_text(text=text, aliases=SKILL_NAME_ALIASES) == (text, 0)
-
-    @pytest.fixture
-    def migrated_home(self, tmp_path: Path) -> Path:
-        home = tmp_path / "config-home"
-        (home / "playbooks").mkdir(parents=True)
-        (home / "friction.yaml").write_text("defaults:\n  wrap_up: dev10x:session-wrap-up\n")
-        (home / "playbooks" / "work-on.yaml").write_text(
-            "steps:\n  - skill: dev10x:reflect\n  - skill: dev10x:session-config-seed\n"
-        )
-        result = migrate_user_configs(config_home=home, dry_run=False)
-        assert isinstance(result, SuccessResult)
-        return home
-
-    def test_shipped_table_migrates_a_temp_config_home(self, migrated_home: Path) -> None:
-        assert _texts(home=migrated_home) == {
-            "friction.yaml": "defaults:\n  wrap_up: dev10x-tasks:session-wrap-up\n",
-            "playbooks/work-on.yaml": (
-                "steps:\n  - skill: dev10x-tasks:reflect\n  - skill: dev10x:session-config-seed\n"
-            ),
-        }
-
-
-MOVED_TO_SCOPING_IN_GH_1570 = (
-    "adr",
-    "adr-evaluate",
-    "artifact",
-    "ddd",
-    "diagram-bpmn",
-    "diagram-c4",
-    "diagram-sequence",
-    "estimate",
-    "jira",
-    "jtbd",
-    "linear",
-    "project-audit",
-    "project-scope",
-    "scope",
-    "spec-sync",
-    "spec-update",
-    "ticket-create",
-    "ticket-jtbd",
-    "ticket-scope",
-)
-
-
-class TestScopingExtractionAliases:
-    @pytest.mark.parametrize("skill", MOVED_TO_SCOPING_IN_GH_1570)
-    def test_old_name_resolves_to_the_scoping_plugin(self, skill: str) -> None:
-        assert resolve_skill_alias(name=f"dev10x:{skill}") == f"dev10x-scoping:{skill}"
-
-    def test_rewrites_names_that_share_a_suffix_separately(self) -> None:
-        text = (
-            "skills:\n  - dev10x:scope\n  - dev10x:ticket-scope\n  - dev10x:project-scope\n"
-            "  - dev10x:jtbd\n  - dev10x:ticket-jtbd\n  - dev10x:adr\n  - dev10x:adr-evaluate\n"
-        )
-
-        assert migrate_text(text=text, aliases=SKILL_NAME_ALIASES) == (
-            "skills:\n  - dev10x-scoping:scope\n  - dev10x-scoping:ticket-scope\n"
-            "  - dev10x-scoping:project-scope\n  - dev10x-scoping:jtbd\n"
-            "  - dev10x-scoping:ticket-jtbd\n  - dev10x-scoping:adr\n"
-            "  - dev10x-scoping:adr-evaluate\n",
-            7,
-        )
-
-    def test_sends_a_coding_name_that_shares_a_prefix_to_coding(self) -> None:
-        text = "skill: dev10x:ticket-branch\n"
-
-        assert migrate_text(text=text, aliases=SKILL_NAME_ALIASES) == (
-            "skill: dev10x-coding:ticket-branch\n",
-            1,
-        )
-
-    @pytest.fixture
-    def migrated_home(self, tmp_path: Path) -> Path:
-        home = tmp_path / "config-home"
-        (home / "playbooks").mkdir(parents=True)
-        (home / "friction.yaml").write_text("defaults:\n  scope: dev10x:ticket-scope\n")
-        (home / "playbooks" / "work-on.yaml").write_text(
-            "steps:\n  - skill: dev10x:ticket-create\n  - skill: dev10x:ticket-branch\n"
-        )
-        (home / "dod-acceptance-criteria.yaml").write_text("- skill: dev10x:spec-sync\n")
-        result = migrate_user_configs(config_home=home, dry_run=False)
-        assert isinstance(result, SuccessResult)
-        return home
-
-    def test_shipped_table_migrates_a_temp_config_home(self, migrated_home: Path) -> None:
-        assert _texts(home=migrated_home) == {
-            "friction.yaml": "defaults:\n  scope: dev10x-scoping:ticket-scope\n",
-            "dod-acceptance-criteria.yaml": "- skill: dev10x-scoping:spec-sync\n",
-            "playbooks/work-on.yaml": (
-                "steps:\n  - skill: dev10x-scoping:ticket-create\n"
-                "  - skill: dev10x-coding:ticket-branch\n"
-            ),
-        }
-
-
-MOVED_TO_CODING_IN_GH_1572 = (
-    "ci-review",
-    "fanout",
-    "foreman",
-    "gchat-review-request",
-    "gh-pr-bookmark",
-    "gh-pr-create",
-    "gh-pr-doctor",
-    "gh-pr-fixup",
-    "gh-pr-merge",
-    "gh-pr-monitor",
-    "gh-pr-request-review",
-    "gh-pr-respond",
-    "gh-pr-review",
-    "gh-pr-triage",
-    "gh-review-setup",
-    "git",
-    "git-alias-setup",
-    "git-branch-prune",
-    "git-commit",
-    "git-commit-split",
-    "git-fixup",
-    "git-groom",
-    "git-promote",
-    "git-worktree",
-    "git-worktree-prune",
-    "ide-normalize",
-    "investigate",
-    "py-mockito",
-    "py-test",
-    "py-test-flaky",
-    "py-uv",
-    "qa-scope",
-    "release-notes",
-    "request-review",
-    "review",
-    "review-fix",
-    "slack-review-request",
-    "ticket-branch",
-    "verify-acc-dod",
-    "work-on",
-)
-
-
-class TestCodingExtractionAliases:
-    @pytest.mark.parametrize("skill", MOVED_TO_CODING_IN_GH_1572)
-    def test_old_name_resolves_to_the_coding_plugin(self, skill: str) -> None:
-        assert resolve_skill_alias(name=f"dev10x:{skill}") == f"dev10x-coding:{skill}"
-
-    def test_rewrites_git_and_its_longer_siblings_separately(self) -> None:
-        text = (
-            "skills:\n  - dev10x:git\n  - dev10x:git-commit\n  - dev10x:git-worktree-prune\n"
-            "  - dev10x:review\n  - dev10x:review-fix\n"
-        )
-
-        assert migrate_text(text=text, aliases=SKILL_NAME_ALIASES) == (
-            "skills:\n  - dev10x-coding:git\n  - dev10x-coding:git-commit\n"
-            "  - dev10x-coding:git-worktree-prune\n  - dev10x-coding:review\n"
-            "  - dev10x-coding:review-fix\n",
-            5,
-        )
-
-    def test_leaves_a_core_name_that_shares_a_prefix(self) -> None:
-        text = "skill: dev10x:playbook-maintenance\n"
-
-        assert migrate_text(text=text, aliases=SKILL_NAME_ALIASES) == (text, 0)
-
-    @pytest.fixture
-    def migrated_home(self, tmp_path: Path) -> Path:
-        home = tmp_path / "config-home"
-        (home / "playbooks").mkdir(parents=True)
-        (home / "friction.yaml").write_text("defaults:\n  commit: dev10x:git-commit\n")
-        (home / "playbooks" / "work-on.yaml").write_text(
-            "steps:\n  - skill: dev10x:gh-pr-create\n  - skill: dev10x:playbook\n"
-        )
-        (home / "dod-acceptance-criteria.yaml").write_text("- skill: dev10x:verify-acc-dod\n")
-        result = migrate_user_configs(config_home=home, dry_run=False)
-        assert isinstance(result, SuccessResult)
-        return home
-
-    def test_shipped_table_migrates_a_temp_config_home(self, migrated_home: Path) -> None:
-        assert _texts(home=migrated_home) == {
-            "friction.yaml": "defaults:\n  commit: dev10x-coding:git-commit\n",
-            "dod-acceptance-criteria.yaml": "- skill: dev10x-coding:verify-acc-dod\n",
-            "playbooks/work-on.yaml": (
-                "steps:\n  - skill: dev10x-coding:gh-pr-create\n  - skill: dev10x:playbook\n"
-            ),
-        }
-
-
 RETIRED_IN_GH_1865 = (
     "dev10x:aws-vault",
     "dev10x:db",
@@ -508,9 +182,20 @@ RETIRED_IN_GH_1865 = (
     "dev10x:yt-upload",
 )
 
+RETIRED_IN_GH_2041 = (
+    "dev10x:slack",
+    "dev10x:gog",
+    "dev10x:skill-audit",
+    "dev10x:park",
+    "dev10x:adr",
+    "dev10x:work-on",
+    "dev10x:git-commit",
+    "dev10x:slack-review-request",
+)
+
 
 class TestRegister:
-    @pytest.mark.parametrize("old", RETIRED_IN_GH_1865)
+    @pytest.mark.parametrize("old", [*RETIRED_IN_GH_1865, *RETIRED_IN_GH_2041])
     def test_retired_extraction_name_is_no_longer_rewritten(self, old: str) -> None:
         assert resolve_skill_alias(name=old) == old
 
