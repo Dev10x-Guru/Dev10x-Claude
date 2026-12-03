@@ -2355,12 +2355,25 @@ _STDIN_SHELL_WRAPPERS = frozenset({"sudo", "doas"})
 # expect reads Tcl, which can spawn anything, from its stdin.
 _STDIN_SCRIPT_PROGRAMS = frozenset({"at", "batch", "parallel", "expect"})
 _EXEC_CLIS = _CONTAINER_CLIS | {"lxc", "incus", "crictl"}
-_CONTAINER_EXEC = "exec"
+_CONTAINER_RUN_VERBS = frozenset({"exec", "run", "debug"})
+_CONTAINER_SHELL_VERBS = frozenset({"attach", "shell"})
+_CONTAINER_STDIN_VERBS = _CONTAINER_RUN_VERBS | _CONTAINER_SHELL_VERBS
+# The options of `docker|podman exec`, `docker compose exec`, `kubectl
+# exec`, `lxc exec` and `crictl exec` that a command slot can be read past.
 _EXEC_VALUE_OPTIONS = frozenset(
     {"-u", "--user", "-w", "--workdir", "-e", "--env", "--env-file", "--detach-keys"}
     | {"-c", "--container", "-n", "--namespace", "--context", "--timeout"}
-    | {"--group", "--cwd", "--mode"}
+    | {"--group", "--cwd", "--mode", "--index", "--project", "-p", "--project-name"}
+    | {"--kubeconfig", "-s", "--server", "--as", "--as-group", "--as-uid", "--token"}
+    | {"--cluster", "--request-timeout", "--tls-server-name", "-f", "--filename"}
+    | {"--pod-running-timeout", "--certificate-authority", "--client-certificate"}
+    | {"--client-key", "--user-name"}
 )
+_EXEC_FLAGS = frozenset(
+    {"--interactive", "--tty", "--detach", "--privileged", "--stdin", "--quiet"}
+    | {"--no-TTY", "--insecure-skip-tls-verify"}
+)
+_EXEC_FLAG_LETTERS = frozenset("itdqT")
 _SSHPASS = "sshpass"
 _SSHPASS_VALUE_OPTIONS = frozenset({"-f", "-d", "-p", "-P"})
 _AUTOSSH_VALUE_OPTIONS = frozenset({"-M"})
@@ -2436,30 +2449,92 @@ def reads_stdin_script(*, parts: list[str], budget: ExpansionBudget | None = Non
     if name == _SSHPASS:
         rest = program[_skip_options(parts=program, idx=1, value_options=_SSHPASS_VALUE_OPTIONS) :]
         return bool(rest) and reads_stdin_script(parts=rest, budget=budget)
-    if name in _EXEC_CLIS and _CONTAINER_EXEC in program[1:]:
-        # Every suffix is only a candidate command, so an expanded word
-        # among them may be an argument (`psql -d "$DB"`); only the
-        # command slot fails closed.
-        return _runs_computed_program(parts=_container_command(parts=program)) or any(
-            _command_reads_stdin(command=command, budget=budget, judge_computed=False)
-            for command in _container_commands(parts=program)
-        )
+    verb = _container_verb(name=name, program=program)
+    if verb is not None:
+        return _container_reads_stdin(program=program, verb=verb, budget=budget)
     nested = _runner_commands(name=name, program=program)
     if nested is None:
         return False
     return any(_command_reads_stdin(command=command, budget=budget) for command in nested)
 
 
-def _container_command(*, parts: list[str]) -> list[str]:
-    """The argv in a container CLI's command slot: after ``--``, or after
-    ``exec``, its options and the container name."""
-    if "--" in parts:
-        return parts[parts.index("--") + 1 :]
-    idx = _skip_options(
-        parts=parts, idx=parts.index(_CONTAINER_EXEC) + 1, value_options=_EXEC_VALUE_OPTIONS
+def _container_verb(*, name: str, program: list[str]) -> int | None:
+    """Index of the first verb that hands a container CLI's stdin on."""
+    if name not in _EXEC_CLIS:
+        return None
+    return next(
+        (index for index, word in enumerate(program) if word in _CONTAINER_STDIN_VERBS), None
     )
-    idx = _skip_options(parts=parts, idx=idx + 1, value_options=_EXEC_VALUE_OPTIONS)
+
+
+def _container_reads_stdin(*, program: list[str], verb: int, budget: ExpansionBudget) -> bool:
+    """``attach`` and ``lxc shell`` run a shell on stdin; ``exec``, ``run``
+    and ``debug`` do when a shell is among their candidate commands.
+
+    Every suffix is only a candidate command, so an expanded word among
+    them may be an argument (``psql -d "$DB"``). Only a command slot read
+    unambiguously narrows the computed-program check to that slot; when
+    any option is unknown or ``--`` sits out of place, a computed word
+    anywhere in the argv counts as a shell.
+    """
+    if program[verb] in _CONTAINER_SHELL_VERBS:
+        return True
+    slot = _container_command(parts=program, start=verb + 1)
+    computed = (
+        _runs_computed_program(parts=slot)
+        if slot is not None
+        else any(_COMPUTED_PROGRAM_RE.search(word) for word in program[verb + 1 :])
+    )
+    return computed or any(
+        _command_reads_stdin(command=command, budget=budget, judge_computed=False)
+        for command in _container_commands(parts=program)
+    )
+
+
+def _container_command(*, parts: list[str], start: int) -> list[str] | None:
+    """The argv in a container CLI's command slot, after the verb's options,
+    the container name and an optional ``--``. ``None`` when the slot
+    cannot be read for sure: an unknown option, a ``--`` before the
+    container name, or no container name at all."""
+    idx = _skip_known_exec_options(parts=parts, idx=start)
+    if idx is None or idx >= len(parts) or parts[idx] == "--":
+        return None
+    idx = _skip_known_exec_options(parts=parts, idx=idx + 1)
+    if idx is None:
+        return None
+    if idx < len(parts) and parts[idx] == "--":
+        idx += 1
     return parts[idx:]
+
+
+def _skip_known_exec_options(*, parts: list[str], idx: int) -> int | None:
+    """Index past the options at ``idx``, stopping at ``--`` or a plain
+    word; ``None`` at an option this table does not know."""
+    while idx < len(parts) and parts[idx].startswith("-") and parts[idx] not in ("-", "--"):
+        width = _exec_option_width(word=parts[idx])
+        if width is None:
+            return None
+        idx += width
+    return idx
+
+
+def _exec_option_width(*, word: str) -> int | None:
+    """How many words an exec option spans, or ``None`` when unknown."""
+    name, equals, _ = word.partition("=")
+    if equals:
+        return 1 if name in _EXEC_VALUE_OPTIONS else None
+    if word in _EXEC_FLAGS:
+        return 1
+    if word in _EXEC_VALUE_OPTIONS:
+        return 2
+    letters = word[1:]
+    if word.startswith("--") or not letters:
+        return None
+    if set(letters) <= _EXEC_FLAG_LETTERS:
+        return 1
+    if set(letters[:-1]) <= _EXEC_FLAG_LETTERS and f"-{letters[-1]}" in _EXEC_VALUE_OPTIONS:
+        return 2
+    return None
 
 
 def _runner_commands(*, name: str, program: list[str]) -> list[str] | None:
