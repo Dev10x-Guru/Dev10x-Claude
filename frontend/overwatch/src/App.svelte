@@ -19,16 +19,19 @@
   } from "./lib/api";
   import { fetchArtifact, parseRoute, type ArtifactDocument } from "./lib/artifact";
   import { bucket, clockTime, headline } from "./lib/format";
+  import { askedNow, freshAlerts, type Asked } from "./lib/notify";
   import { isOverviewHash } from "./lib/overview";
   import {
     ASIDE,
     SIDE,
     clampWidth,
     loadAfterAnswer,
+    loadDesktopAlerts,
     loadPins,
     loadView,
     loadWidth,
     saveAfterAnswer,
+    saveDesktopAlerts,
     savePins,
     saveView,
     saveWidth,
@@ -116,6 +119,11 @@
   let pending = $state(false);
   let toast = $state<{ text: string; ok: boolean } | null>(null);
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
+  const alertsSupported = typeof Notification !== "undefined";
+  let alertsWanted = $state(loadDesktopAlerts());
+  let alertsPermission = $state<NotificationPermission>(alertsSupported ? Notification.permission : "denied");
+  const alertsOn = $derived(alertsWanted && alertsPermission === "granted");
+  let asked: Asked | null = null;
 
   const sessions = $derived(snapshot?.sessions ?? []);
   const groups = $derived(bucket(sessions));
@@ -187,6 +195,35 @@
     const kept = pruneSent(sessions, sent);
     if (Object.keys(kept).length !== Object.keys(sent).length) sent = kept;
   });
+
+  $effect(() => {
+    if (!snapshot) return;
+    const alerts = freshAlerts(sessions, asked);
+    asked = askedNow(sessions);
+    if (!alertsOn || document.hasFocus()) return;
+    for (const alert of alerts) {
+      const shown = new Notification(alert.title, { body: alert.body, tag: alert.tag });
+      shown.onclick = () => {
+        window.focus();
+        select(alert.sessionId);
+        shown.close();
+      };
+    }
+  });
+
+  async function toggleAlerts(): Promise<void> {
+    if (alertsOn) {
+      alertsWanted = false;
+      saveDesktopAlerts(false);
+      return;
+    }
+    if (alertsPermission !== "granted") alertsPermission = await Notification.requestPermission();
+    alertsWanted = alertsPermission === "granted";
+    saveDesktopAlerts(alertsWanted);
+    if (alertsPermission === "denied") {
+      report({ ok: false, error: "The browser blocks notifications for this page; allow them in site settings." }, "");
+    }
+  }
 
   $effect(() => {
     if (!token) return;
@@ -360,6 +397,17 @@
           Connecting…
         {/if}
       </p>
+      {#if alertsSupported}
+        <button
+          type="button"
+          class={["alerts", { on: alertsOn }]}
+          aria-pressed={alertsOn}
+          title={alertsOn ? "Stop desktop notifications" : "Show a desktop notification when a session asks you something"}
+          onclick={toggleAlerts}
+        >
+          {alertsOn ? "Desktop alerts on" : "Turn on desktop alerts"}
+        </button>
+      {/if}
       {#if snapshot?.settings}
         <PageSettings settings={snapshot.settings} {pending} {run} />
       {/if}
@@ -655,6 +703,34 @@
     color: var(--ink-soft);
     font-size: 0.74rem;
     font-variant-numeric: tabular-nums;
+  }
+
+  .alerts {
+    margin-top: var(--space-2);
+    padding: 0.15rem 0.6rem;
+    font: inherit;
+    font-size: 0.74rem;
+    font-weight: 600;
+    color: var(--ink-soft);
+    background: none;
+    border: 1px solid var(--rule-strong);
+    border-radius: 3px;
+    cursor: pointer;
+  }
+
+  .alerts:hover {
+    color: var(--ink);
+  }
+
+  .alerts.on {
+    color: var(--amber-ink);
+    background: var(--amber-wash);
+    border-color: var(--amber);
+  }
+
+  .alerts:focus-visible {
+    outline: 2px solid var(--amber);
+    outline-offset: 2px;
   }
 
   .conn {

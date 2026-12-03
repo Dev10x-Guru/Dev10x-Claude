@@ -21,6 +21,15 @@ export function loadApprovedOnly(store: Store | null = storage()): boolean {
 export function saveApprovedOnly(only: boolean, store: Store | null = storage()): void {
   write(APPROVED_ONLY_KEY, only ? "1" : "0", store);
 }
+const DESKTOP_ALERTS_KEY = "overwatch.desktop-alerts";
+
+export function loadDesktopAlerts(store: Store | null = storage()): boolean {
+  return read(DESKTOP_ALERTS_KEY, store) === "1";
+}
+
+export function saveDesktopAlerts(on: boolean, store: Store | null = storage()): void {
+  write(DESKTOP_ALERTS_KEY, on ? "1" : "0", store);
+}
 const VIEW_KEY = "overwatch.view";
 const AFTER_ANSWER_KEY = "overwatch.after-answer";
 
