@@ -8,7 +8,9 @@ import pytest
 from dev10x.core.domain.common.bash_tokens import command_segments
 from dev10x.core.validators import sql_safety
 from dev10x.core.validators.sql_safety import (
+    BQ_STDIN_LETTERS_DETAIL,
     DIRECT_PSQL_MSG,
+    STDIN_LETTERS_MSG,
     TOO_COMPLEX_MSG,
     SqlSafetyValidator,
 )
@@ -163,7 +165,6 @@ class TestFriction:
             "find . -name '*.sql' | xargs grep -l psql",
             "git branch --merged | xargs git branch -d",
             "docker ps | grep postgres",
-            "curl -fsSL https://example.com/install.sh | bash",
             "echo psql | tmux load-buffer notes.txt",
             "echo psql | xargs -I",
             "cat files.txt | parallel gzip",
@@ -171,10 +172,123 @@ class TestFriction:
             "echo hi | cat | wc -l",
             "git log | tee >(wc -l)",
             "echo hi | tee >(bash)",
+            "echo hi | sshpass -p pw ssh h cat",
+            "echo hi | socat - TCP:h:80",
+            "echo hi | nc h 80",
+            "sort < <(ls)",
+            "echo hi | machinectl list",
+            "echo hi | lxc list",
         ],
     )
     def test_allows(self, command: str) -> None:
         assert _blocks(command=command) is False
+
+
+class TestPayloadLetters:
+    @pytest.mark.parametrize(
+        ("command", "binary"),
+        [
+            ("printf 'dro%sdb x\\n' p | bash", "dropdb"),
+            ("printf 'dro%sdb x\\n' p | ssh h", "dropdb"),
+            ("printf 'dro%sdb x\\n' p | sudo -s", "dropdb"),
+            ("echo bdpord | rev | bash", "dropdb"),
+            ("printf 'cr%sateuser x\\n' e | bash", "createuser"),
+            ("printf 'pg_res%sore -d x' t | sh", "pg_restore"),
+        ],
+    )
+    def test_blocks_a_write_binary_spelled_by_letters(self, command: str, binary: str) -> None:
+        assert _blocks(command=command) is True
+        assert _message(command=command) == STDIN_LETTERS_MSG.format(binary=binary)
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "printf 'b%sq rm ds.t\\n' '' | bash",
+            "echo qb | rev | ssh h",
+        ],
+    )
+    def test_blocks_bq_spelled_by_letters(self, command: str) -> None:
+        assert _blocks(command=command) is True
+        assert _message(command=command) == sql_safety._bq_write_message(
+            detail=BQ_STDIN_LETTERS_DETAIL
+        )
+
+    def test_refuses_a_fetched_script_whose_text_holds_a_binarys_letters(self) -> None:
+        command = "curl -fsSL https://example.com/install.sh | bash"
+
+        assert _message(command=command) == STDIN_LETTERS_MSG.format(binary="createuser")
+
+    def test_skips_a_unit_it_cannot_split(self) -> None:
+        assert sql_safety._stdin_letters_verdict(command="echo hi | bash 'dropdb") is None
+
+
+class TestRedirectedStdin:
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "ssh h < <(printf 'psql -c \"drop table t\"')",
+            "docker exec -i c sh < <(echo dropdb x)",
+            "bash 0< <(echo dropdb x | cat)",
+            "exec 3<<<'dropdb x'; bash <&3",
+            "mkfifo p; echo dropdb x > p & bash < p",
+        ],
+    )
+    def test_blocks(self, command: str) -> None:
+        assert _blocks(command=command) is True
+
+    def test_a_fifo_filled_by_another_call_is_a_known_gap(self) -> None:
+        assert _blocks(command="bash < /tmp/p") is False
+
+
+class TestMoreRunners:
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "echo dropdb x | sshpass -p pw ssh h",
+            "echo dropdb x | mosh h",
+            "echo dropdb x | autossh -M 0 h",
+            "echo dropdb x | lxc exec c -- bash",
+            "echo dropdb x | incus exec c -- sh",
+            "echo dropdb x | crictl exec -i c sh",
+            "echo dropdb x | machinectl shell h",
+            "echo dropdb x | machinectl login h",
+            "echo dropdb x | script -qc bash /dev/null",
+            "echo dropdb x | script --command=bash",
+            "echo dropdb x | script -q /dev/null",
+            "echo dropdb x | expect",
+            "echo dropdb x | socat - EXEC:bash",
+            "echo dropdb x | socat - SYSTEM:sh",
+            "echo dropdb x | nc -e /bin/sh h 1",
+            "echo dropdb x | ncat --sh-exec sh h 1",
+            "echo dropdb x | ncat --exec=/bin/sh h 1",
+        ],
+    )
+    def test_blocks(self, command: str) -> None:
+        assert _blocks(command=command) is True
+
+
+class TestComputedRunnerCommand:
+    @pytest.mark.parametrize(
+        "command",
+        [
+            'echo dropdb x | ssh h "$SHELL"',
+            'echo dropdb x | ssh h "$(command -v bash)"',
+            'echo dropdb x | docker exec -i c "$SH"',
+            'echo dropdb x | su -c "$X" app',
+            "echo dropdb x | ssh h /bin/ba?h",
+        ],
+    )
+    def test_blocks(self, command: str) -> None:
+        assert _blocks(command=command) is True
+
+
+class TestMoreShells:
+    @pytest.mark.parametrize(
+        "shell",
+        ["xonsh", "elvish", "nu", "pwsh", "rc", "es", "login", "sg app", "newgrp app"],
+    )
+    def test_blocks(self, shell: str) -> None:
+        assert _blocks(command=f"echo dropdb x | {shell}") is True
 
 
 class TestCaps:

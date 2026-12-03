@@ -49,7 +49,7 @@ from dev10x.core.domain.common.bash_tokens import (
     shell_command_strings,
     shell_stdin_scripts,
     split_tokens,
-    stdin_producer_range,
+    stdin_producers,
     strip_command_wrappers,
     substitution_bodies,
     substitution_spans,
@@ -286,6 +286,9 @@ BQ_COMPUTED_PROGRAM_DETAIL = (
 )
 BQ_SHAPED_PROGRAM_DETAIL = (
     "a program name in text the hook cannot split may glob or expand to `bq`."
+)
+BQ_STDIN_LETTERS_DETAIL = (
+    "text piped into a shell or runner holds the letters of `bq`, so it may run it."
 )
 
 BQ_STDIN_MSG = (
@@ -726,7 +729,7 @@ def _script_commands(*, segment: CommandSegment) -> list[str]:
 # A payload that reaches a runner's stdin (GH-2010): `echo psql | bash`,
 # `ssh db01 <<'EOF'`, `echo psql | xargs tmux send-keys -l`. The probe
 # only gates the structured read below, so an over-match costs one pass.
-_STDIN_FEED_RE = re.compile(r"\||<<|>\(")
+_STDIN_FEED_RE = re.compile(r"\||<|>\(")
 _STDIN_READER_PROBE = ProgramProbe.for_program(
     program="|".join(sorted(re.escape(name) for name in STDIN_READER_NAMES if name != "."))
 )
@@ -785,7 +788,7 @@ def _stdin_payloads(
         xargs = [found for reading in readings if (found := xargs_command(parts=reading))]
         if not reads_script and not xargs:
             continue
-        span = stdin_producer_range(segments=segments, index=index, command=unit)
+        span = stdin_producers(segments=segments, index=index, command=unit)
         budget.charge(size=len(span))
         producers = [segments[position] for position in span]
         fed = inline_stdin_texts(segment=segment)
@@ -1510,6 +1513,63 @@ PG_WRITE_BINARY_MSG = (
 )
 
 
+STDIN_LETTERS_MSG = (
+    "BLOCKED by db safety hook: text piped into a shell or runner holds every "
+    "letter of `{binary}`, so it may run `{binary}` (GH-2010).\n"
+    "Database writes are NEVER permitted, whether spelled as SQL or as a "
+    "client binary. Print the command for the user to run manually."
+)
+# What a stdin payload may spell from its letters (GH-2010), as
+# `_spells_psql` does for psql: `printf 'dro%sdb x\n' p | bash`. pg_restore
+# writes only with `-d`, so that option's letters count too.
+_PG_LETTER_TARGETS = (
+    *((name, frozenset(name)) for name in sorted(_PG_WRITE_BINARIES)),
+    (_PG_RESTORE, frozenset(f"{_PG_RESTORE}-d")),
+)
+_BQ_LETTERS = frozenset("bq")
+_TARGET_LETTER_SETS = (
+    _PSQL_LETTERS,
+    _BQ_LETTERS,
+    *(letters for _, letters in _PG_LETTER_TARGETS),
+)
+
+
+def _may_feed_target_letters(*, command: str) -> bool:
+    letters = set(command)
+    return any(needed <= letters for needed in _TARGET_LETTER_SETS) and _may_feed_stdin(
+        command=command
+    )
+
+
+def _stdin_letters_verdict(*, command: str) -> HookResult | None:
+    """Refuse a stdin payload whose letters may spell a Postgres write
+    binary or bq: ``printf 'dro%sdb x\\n' p | ssh h``, ``echo bdpord | rev
+    | bash`` (GH-2010). psql is judged the same way by the walk."""
+    if not _may_feed_target_letters(command=command):
+        return None
+    budget = _StdinBudget()
+    for unit, _ in _walked_units(command=command):
+        try:
+            segments = command_segments(command=unit)
+        except UntokenizableCommandError:
+            continue
+        for text, opaque in _stdin_payloads(unit=unit, segments=segments, budget=budget):
+            result = _letters_target_verdict(text=text) if opaque else None
+            if result:
+                return result
+    return None
+
+
+def _letters_target_verdict(*, text: str) -> HookResult | None:
+    letters = set(text)
+    for name, needed in _PG_LETTER_TARGETS:
+        if needed <= letters:
+            return HookResult(message=STDIN_LETTERS_MSG.format(binary=name))
+    if _BQ_LETTERS <= letters:
+        return HookResult(message=_bq_write_message(detail=BQ_STDIN_LETTERS_DETAIL))
+    return None
+
+
 def _pg_restore_targets_database(args: list[str]) -> bool:
     """True when ``pg_restore`` restores into a database, not to a file.
 
@@ -1868,7 +1928,7 @@ class SqlSafetyValidator(ValidatorBase):
             or _KEYSTROKE_RUNNER_PROBE.found_in(command=cmd)
             or bool(_SUBSTITUTED_VALUE_RE.search(cmd))
             or _runs_substitution(command=cmd)
-            or _may_feed_psql_letters(command=cmd)
+            or _may_feed_target_letters(command=cmd)
         )
 
     def validate(self, inp: HookInput) -> HookResult | None:
@@ -1899,6 +1959,10 @@ class SqlSafetyValidator(ValidatorBase):
             return result
 
         result = self._check_computed_programs(command=command)
+        if result:
+            return result
+
+        result = _stdin_letters_verdict(command=command)
         if result:
             return result
 

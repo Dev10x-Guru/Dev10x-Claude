@@ -10,6 +10,7 @@ from dev10x.core.domain.common.bash_tokens import (
     inline_stdin_texts,
     reads_stdin_script,
     stdin_producer_range,
+    stdin_producers,
     xargs_command,
 )
 
@@ -40,6 +41,14 @@ class TestReadsStdinScript:
             ["at", "now"],
             ["batch"],
             ["parallel"],
+            ["sshpass", "-p", "pw", "ssh", "h"],
+            ["autossh", "-M", "0", "h"],
+            ["machinectl", "shell", "h", "/bin/bash"],
+            ["script", "-c", "bash"],
+            ["script", "-cbash"],
+            ["socat", "-", "exec:bash -i,pty"],
+            ["nc", "-lvc", "sh"],
+            ["ssh", "h", "$SHELL"],
         ],
     )
     def test_true(self, parts: list[str]) -> None:
@@ -59,6 +68,14 @@ class TestReadsStdinScript:
             ["tmux", "send-keys", "-"],
             ["screen", "-X", "readbuf", "/tmp/payload"],
             ["screen", "-X", "paste", "-"],
+            ["sshpass", "-p", "pw"],
+            ["sshpass", "-p", "pw", "ssh", "h", "cat"],
+            ["machinectl", "list"],
+            ["machinectl", "shell", "h", "/usr/bin/top"],
+            ["script", "-c", "top"],
+            ["socat", "-", "TCP:h:80"],
+            ["nc", "-q", "0", "h", "80"],
+            ["lxc", "exec", "c", "--", "top"],
         ],
     )
     def test_false(self, parts: list[str]) -> None:
@@ -119,6 +136,27 @@ class TestStdinProducerRange:
         assert list(stdin_producer_range(segments=segments, index=index, command=command)) == (
             expected
         )
+
+
+class TestStdinProducers:
+    @pytest.mark.parametrize(
+        ("command", "index", "expected"),
+        [
+            ("echo a | bash", 1, [0]),
+            ("ssh h < <(echo a | cat); ls", 0, [1, 2]),
+            ("exec 3<<<a; ls; bash <&3", 2, [0, 1]),
+            ("bash <&0", 0, []),
+            ("echo a > p & ls > q; bash < p", 2, [0]),
+            ("bash 3< <(echo a)", 0, []),
+            ("bash < f", 0, []),
+        ],
+    )
+    def test_finds_every_writer_to_stdin(
+        self, command: str, index: int, expected: list[int]
+    ) -> None:
+        segments = command_segments(command=command)
+
+        assert stdin_producers(segments=segments, index=index, command=command) == expected
 
 
 class TestInlineStdinTexts:
