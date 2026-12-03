@@ -2358,22 +2358,49 @@ _EXEC_CLIS = _CONTAINER_CLIS | {"lxc", "incus", "crictl"}
 _CONTAINER_RUN_VERBS = frozenset({"exec", "run", "debug"})
 _CONTAINER_SHELL_VERBS = frozenset({"attach", "shell"})
 _CONTAINER_STDIN_VERBS = _CONTAINER_RUN_VERBS | _CONTAINER_SHELL_VERBS
-# The options of `docker|podman exec`, `docker compose exec`, `kubectl
-# exec`, `lxc exec` and `crictl exec` that a command slot can be read past.
-_EXEC_VALUE_OPTIONS = frozenset(
-    {"-u", "--user", "-w", "--workdir", "-e", "--env", "--env-file", "--detach-keys"}
-    | {"-c", "--container", "-n", "--namespace", "--context", "--timeout"}
-    | {"--group", "--cwd", "--mode", "--index", "--project", "-p", "--project-name"}
-    | {"--kubeconfig", "-s", "--server", "--as", "--as-group", "--as-uid", "--token"}
-    | {"--cluster", "--request-timeout", "--tls-server-name", "-f", "--filename"}
-    | {"--pod-running-timeout", "--certificate-authority", "--client-certificate"}
-    | {"--client-key", "--user-name"}
+_ENTRYPOINT_OPTION = "--entrypoint"
+
+
+@dataclass(frozen=True)
+class _ExecOptions:
+    """The options one container CLI's exec/run/debug verbs take."""
+
+    value_options: frozenset[str]
+    flags: frozenset[str]
+    flag_letters: frozenset[str]
+
+
+# `docker|podman exec|run` and `docker compose exec|run`.
+_DOCKER_EXEC_OPTIONS = _ExecOptions(
+    value_options=frozenset(
+        {"-u", "--user", "-w", "--workdir", "-e", "--env", "--env-file", "--detach-keys"}
+        | {"--name", "-v", "--volume", "--network", "--net", "-p", "--publish"}
+        | {_ENTRYPOINT_OPTION, "--platform", "--pull", "--index", "--project-name"}
+    ),
+    flags=frozenset(
+        {"--interactive", "--tty", "--detach", "--privileged", "--rm", "--init"} | {"--no-TTY"}
+    ),
+    flag_letters=frozenset("itdT"),
 )
-_EXEC_FLAGS = frozenset(
-    {"--interactive", "--tty", "--detach", "--privileged", "--stdin", "--quiet"}
-    | {"--no-TTY", "--insecure-skip-tls-verify"}
+# `kubectl exec|run|debug` with kubectl's global options.
+_KUBECTL_EXEC_OPTIONS = _ExecOptions(
+    value_options=frozenset(
+        {"-c", "--container", "-n", "--namespace", "--context", "--user", "--image"}
+        | {"--kubeconfig", "-s", "--server", "--as", "--as-group", "--as-uid", "--token"}
+        | {"--cluster", "--request-timeout", "--tls-server-name", "-f", "--filename"}
+        | {"--pod-running-timeout", "--certificate-authority", "--client-certificate"}
+        | {"--client-key"}
+    ),
+    flags=frozenset({"--stdin", "--tty", "--quiet", "--rm", "--insecure-skip-tls-verify"}),
+    flag_letters=frozenset("itq"),
 )
-_EXEC_FLAG_LETTERS = frozenset("itdqT")
+# Only these CLIs have a command slot read for sure; every other one
+# (lxc, incus, crictl, nerdctl, oc) fails closed.
+_EXEC_OPTION_TABLES = {
+    "docker": _DOCKER_EXEC_OPTIONS,
+    "podman": _DOCKER_EXEC_OPTIONS,
+    "kubectl": _KUBECTL_EXEC_OPTIONS,
+}
 _SSHPASS = "sshpass"
 _SSHPASS_VALUE_OPTIONS = frozenset({"-f", "-d", "-p", "-P"})
 _AUTOSSH_VALUE_OPTIONS = frozenset({"-M"})
@@ -2479,60 +2506,102 @@ def _container_reads_stdin(*, program: list[str], verb: int, budget: ExpansionBu
     """
     if program[verb] in _CONTAINER_SHELL_VERBS:
         return True
-    slot = _container_command(parts=program, start=verb + 1)
-    computed = (
-        _runs_computed_program(parts=slot)
-        if slot is not None
-        else any(_COMPUTED_PROGRAM_RE.search(word) for word in program[verb + 1 :])
+    table = _EXEC_OPTION_TABLES.get(_program_name(word=program[0]))
+    slot = (
+        None if table is None else _container_command(parts=program, start=verb + 1, table=table)
     )
-    return computed or any(
-        _command_reads_stdin(command=command, budget=budget, judge_computed=False)
-        for command in _container_commands(parts=program)
+    if slot is None:
+        computed = any(_COMPUTED_PROGRAM_RE.search(word) for word in program[verb + 1 :])
+    else:
+        computed = _runs_computed_program(parts=slot.argv)
+    return (
+        computed
+        or (
+            slot is not None
+            and slot.entrypoint
+            and _command_reads_stdin(
+                command=shlex.join(slot.argv), budget=budget, judge_computed=False
+            )
+        )
+        or any(
+            _command_reads_stdin(command=command, budget=budget, judge_computed=False)
+            for command in _container_commands(parts=program)
+        )
     )
 
 
-def _container_command(*, parts: list[str], start: int) -> list[str] | None:
+@dataclass(frozen=True)
+class _ContainerSlot:
+    """A container command slot read for sure; ``entrypoint`` says the
+    first word came from ``--entrypoint`` rather than after the image."""
+
+    argv: list[str]
+    entrypoint: bool
+
+
+def _container_command(
+    *,
+    parts: list[str],
+    start: int,
+    table: _ExecOptions,
+) -> _ContainerSlot | None:
     """The argv in a container CLI's command slot, after the verb's options,
-    the container name and an optional ``--``. ``None`` when the slot
-    cannot be read for sure: an unknown option, a ``--`` before the
-    container name, or no container name at all."""
-    idx = _skip_known_exec_options(parts=parts, idx=start)
-    if idx is None or idx >= len(parts) or parts[idx] == "--":
+    the container name and an optional ``--``, led by any ``--entrypoint``.
+    ``None`` when the slot cannot be read for sure: an unknown option, a
+    ``--`` before the container name, or no container name at all."""
+    walk = _skip_known_exec_options(parts=parts, idx=start, table=table)
+    if walk is None or walk.idx >= len(parts) or parts[walk.idx] == "--":
         return None
-    idx = _skip_known_exec_options(parts=parts, idx=idx + 1)
-    if idx is None:
+    after = _skip_known_exec_options(parts=parts, idx=walk.idx + 1, table=table)
+    if after is None:
         return None
-    if idx < len(parts) and parts[idx] == "--":
-        idx += 1
-    return parts[idx:]
+    idx = after.idx + 1 if after.idx < len(parts) and parts[after.idx] == "--" else after.idx
+    entrypoints = [*walk.entrypoints, *after.entrypoints]
+    return _ContainerSlot(argv=[*entrypoints[-1:], *parts[idx:]], entrypoint=bool(entrypoints))
 
 
-def _skip_known_exec_options(*, parts: list[str], idx: int) -> int | None:
+@dataclass(frozen=True)
+class _OptionWalk:
+    idx: int
+    entrypoints: list[str]
+
+
+def _skip_known_exec_options(
+    *,
+    parts: list[str],
+    idx: int,
+    table: _ExecOptions,
+) -> _OptionWalk | None:
     """Index past the options at ``idx``, stopping at ``--`` or a plain
-    word; ``None`` at an option this table does not know."""
+    word, with every ``--entrypoint`` value seen; ``None`` at an option
+    ``table`` does not know."""
+    entrypoints: list[str] = []
     while idx < len(parts) and parts[idx].startswith("-") and parts[idx] not in ("-", "--"):
-        width = _exec_option_width(word=parts[idx])
+        width = _exec_option_width(word=parts[idx], table=table)
         if width is None:
             return None
+        name, equals, value = parts[idx].partition("=")
+        if name == _ENTRYPOINT_OPTION:
+            entrypoints.append(value if equals else " ".join(parts[idx + 1 : idx + 2]))
         idx += width
-    return idx
+    return _OptionWalk(idx=idx, entrypoints=entrypoints)
 
 
-def _exec_option_width(*, word: str) -> int | None:
+def _exec_option_width(*, word: str, table: _ExecOptions) -> int | None:
     """How many words an exec option spans, or ``None`` when unknown."""
     name, equals, _ = word.partition("=")
     if equals:
-        return 1 if name in _EXEC_VALUE_OPTIONS else None
-    if word in _EXEC_FLAGS:
+        return 1 if name in table.value_options else None
+    if word in table.flags:
         return 1
-    if word in _EXEC_VALUE_OPTIONS:
+    if word in table.value_options:
         return 2
     letters = word[1:]
     if word.startswith("--") or not letters:
         return None
-    if set(letters) <= _EXEC_FLAG_LETTERS:
+    if set(letters) <= table.flag_letters:
         return 1
-    if set(letters[:-1]) <= _EXEC_FLAG_LETTERS and f"-{letters[-1]}" in _EXEC_VALUE_OPTIONS:
+    if set(letters[:-1]) <= table.flag_letters and f"-{letters[-1]}" in table.value_options:
         return 2
     return None
 
