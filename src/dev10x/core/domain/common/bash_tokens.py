@@ -2346,12 +2346,15 @@ def runs_script_output(*, parts: list[str]) -> bool:
 
 # Runners that run what reaches their stdin (GH-2010): a login or remote
 # shell (`ssh h`, `su app`, `docker exec -i c sh`), a shell `sudo -s`
-# starts, and `tmux load-buffer -`, whose buffer `paste-buffer` types.
+# starts, `at`/`batch` and `parallel`, which run each input line, and
+# `tmux load-buffer -`, whose buffer `paste-buffer` types.
 _STDIN_SHELL_RUNNERS = frozenset({"ssh"}) | _SU_RUNNERS
 _STDIN_SHELL_WRAPPERS = frozenset({"sudo", "doas"})
+_STDIN_SCRIPT_PROGRAMS = frozenset({"at", "batch", "parallel"})
 _CONTAINER_EXEC = "exec"
 _TMUX_LOAD_BUFFER = "load-buffer"
-_STDIN_PATH = "-"
+_SCREEN_READBUF = "readbuf"
+_STDIN_PATHS = frozenset({"-", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"})
 _XARGS = "xargs"
 _XARGS_DEFAULT_COMMAND = ("echo",)
 # `-I R`, `-IR`, `-i` / `-iR` and `--replace[=R]` put each input line
@@ -2364,13 +2367,15 @@ _XARGS_DEFAULT_REPLACE = "{}"
 # A pipe right after a group or compound closer: the segments do not
 # record where the group opened.
 _GROUP_BEFORE_PIPE_RE = re.compile(r"(?:[)}]|\b(?:done|fi|esac))\s*\|")
+_OUTPUT_SUBSTITUTION = ">("
 STDIN_READER_NAMES = (
     _SHELLS
     | _SCRIPT_SOURCERS
     | _STDIN_SHELL_RUNNERS
     | _STDIN_SHELL_WRAPPERS
     | _CONTAINER_CLIS
-    | {_BUSYBOX, _XARGS, "tmux"}
+    | _STDIN_SCRIPT_PROGRAMS
+    | {_BUSYBOX, _XARGS, "tmux", "screen"}
 )
 
 
@@ -2391,24 +2396,36 @@ def reads_stdin_script(*, parts: list[str], budget: ExpansionBudget | None = Non
     if runs_script_output(parts=parts):
         return True
     program, stages = _wrapper_walk(parts=parts)
+    if any(_loads_buffer_from_stdin(stage=stage) for stage in (*stages, program)):
+        return True
     if not program:
         return any(_program_name(word=stage[0]) in _STDIN_SHELL_WRAPPERS for stage in stages)
     name = _program_name(word=program[0])
+    if name in _STDIN_SCRIPT_PROGRAMS:
+        return True
     if name == "ssh":
         nested = [_ssh_command(parts=program)]
     elif name in _SU_RUNNERS:
         nested = [_su_command(parts=program)]
     elif name in _CONTAINER_CLIS and _CONTAINER_EXEC in program[1:]:
         nested = _container_commands(parts=program)
-    elif name == "tmux":
-        return _STDIN_PATH in program[1:] and any(
-            tmux_command_name(token=word) == _TMUX_LOAD_BUFFER for word in program[1:]
-        )
     else:
         return False
     if budget is None:
         budget = ExpansionBudget()
     return any(_command_reads_stdin(command=command, budget=budget) for command in nested)
+
+
+def _loads_buffer_from_stdin(*, stage: list[str]) -> bool:
+    """``tmux load-buffer -`` or ``screen -X readbuf /dev/stdin``: a paste
+    buffer filled from stdin, which a paste then types."""
+    words = stage[1:]
+    if not _STDIN_PATHS & set(words):
+        return False
+    name = _program_name(word=stage[0])
+    if name == "tmux":
+        return any(tmux_command_name(token=word) == _TMUX_LOAD_BUFFER for word in words)
+    return name == "screen" and _SCREEN_READBUF in words
 
 
 def _command_reads_stdin(*, command: str, budget: ExpansionBudget) -> bool:
@@ -2472,8 +2489,12 @@ def stdin_producer_range(*, segments: Sequence[CommandSegment], index: int, comm
     sit between a command and its pipe (``echo $(date) psql | bash``).
     After a group or compound closer (``{ a; b; } | bash``) it cannot tell
     where the group opened, so every earlier segment counts: over-reading
-    only judges more text. Empty when the segment is not piped.
+    only judges more text. A reader inside ``>(…)`` reads what its holder
+    writes (``echo psql | tee >(bash)``), so every earlier segment counts
+    there too. Empty when the segment is not piped.
     """
+    if segments[index].opener == _OUTPUT_SUBSTITUTION:
+        return range(index)
     if not segments[index].is_piped:
         return range(0)
     if _GROUP_BEFORE_PIPE_RE.search(command):
