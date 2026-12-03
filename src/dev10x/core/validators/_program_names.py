@@ -86,6 +86,9 @@ _KEYWORDS_RE = re.compile(
     r"(?![^\s;&|()]))+"
 )
 _COMMAND_SEPARATORS = frozenset(";&|\n")
+# `a=(` opens an array and `${` a parameter expansion: inside either, a
+# newline separates data, not commands. Keyed by (char, previous char).
+_DATA_OPENERS = {("(", "="): ")", ("{", "$"): "}"}
 _HEREDOC_RE = re.compile(r"<<(?!<)")
 
 _GLOB_CHARS_RE = re.compile(r"[?*\[]")
@@ -184,6 +187,7 @@ class Unresolved:
         found = set(_ARRAY_ASSIGNMENT_RE.findall(text)) | _SHELL_SET_NAMES
         for match in _NAME_SETTING_RE.finditer(text):
             found.update(_IDENTIFIER_RE.findall(match.group(0)))
+        found.update(_names_with_cut_values(text=text))
         return cls(
             names=frozenset(found),
             assigned=frozenset(match.group(1) for match in _ASSIGNMENT_RE.finditer(text)),
@@ -233,6 +237,23 @@ class Unresolved:
 _NOTHING_UNRESOLVED = Unresolved()
 
 
+def _names_with_cut_values(*, text: str) -> set[str]:
+    """Names whose assigned value :data:`_ASSIGNMENT_RE` cuts short.
+
+    ``x=$(echo psql)`` and ``x=`echo psql``` stop at the substitution, and
+    ``x=${u:-a psql}`` stops at the blank inside the expansion, so the
+    value read is not the value bash assigns.
+    """
+    cut: set[str] = set()
+    for match in _ASSIGNMENT_RE.finditer(text):
+        value = match.group(3)
+        following = text[match.end() : match.end() + 1]
+        substitution = following == "`" or (following == "(" and value.endswith("$"))
+        if substitution or value.rfind("${") > value.rfind("}"):
+            cut.add(match.group(1))
+    return cut
+
+
 def _spelled_outside_keywords(*, command: str, names: frozenset[str]) -> frozenset[str]:
     """The names whose letters ``command`` holds outside keywords, with
     printf escapes decoded: ``read p <<< "$(printf '\\x64…')"``.
@@ -248,11 +269,14 @@ def _without_keywords(*, command: str) -> str:
     """``command`` with each keyword in command position blanked.
 
     Only an unquoted, unescaped separator opens a command position, so a
-    quoted or escaped value such as ``'x; do y'`` or ``x\\;do`` keeps its
-    letters.
+    quoted or escaped value such as ``'x; do y'``, ``$'\\'; do '`` or
+    ``x\\;do`` keeps its letters. So does a newline inside an array
+    ``a=(…)`` or a parameter expansion ``${…}``, where a line is data.
     """
     kept: list[str] = []
     quote = ""
+    closers: list[str] = []
+    previous = ""
     at_command = True
     index = 0
     while index < len(command):
@@ -267,15 +291,20 @@ def _without_keywords(*, command: str) -> str:
         step = 2 if escaped else 1
         kept.append(command[index : index + step])
         index += step
-        if escaped:
+        if escaped or quote:
+            # `$'…'` decodes escapes, so `\'` inside it does not close it.
+            quote = "" if quote and not escaped and char == quote[-1] else quote
+            previous = ""
             at_command = False
-        elif quote:
-            quote = "" if char == quote else quote
-        elif char in "'\"":
-            quote = char
-            at_command = False
-        else:
-            at_command = char in _COMMAND_SEPARATORS
+            continue
+        if char in "'\"":
+            quote = "$'" if char == "'" and previous == "$" else char
+        elif (char, previous) in _DATA_OPENERS:
+            closers.append(_DATA_OPENERS[(char, previous)])
+        elif closers and char == closers[-1]:
+            closers.pop()
+        previous = char
+        at_command = char in _COMMAND_SEPARATORS and not closers
     return "".join(kept)
 
 

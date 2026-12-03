@@ -265,6 +265,68 @@ class TestUnresolvedImplicitNames:
         assert _blocks(command=command) is False
 
 
+class TestUnresolvedSecurityReview:
+    """Findings from the PR #2040 security review."""
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "x=$(echo psql); ${x} -c 'DROP TABLE t'",
+            "x=$(echo dropdb); $x prod",
+            "x=$(echo bq); $x rm ds.t",
+            "x=`echo psql`; $x -d prod",
+            'x="$(printf psql)"; "$x" -d prod',
+            "x=a$(echo dropdb); ${x:1} prod",
+            "a=(\ncase\nfor\nuntil\nselect\n)\n"
+            "${a[0]:0:1}${a[1]:2:1}${a[0]:3:1}${a[0]:1:1}${a[2]:2:1}${a[0]:3:1}"
+            "${a[2]:0:1}${a[0]:2:1}${a[0]:3:1}${a[1]:2:1} x",
+            "x=$'\\'; do '; read q <<< rpb; ${x:3:1}${q:0:1}${x:4:1}${q:1:1}${x:3:1}${q:2:1} y",
+            "set -- /usr/bin dropdb; $1/$2 x",
+            "x=$(echo psql); y=$x; $y -d prod",
+            "x+=$(echo psql); $x -d prod",
+            "x=${u:-$(echo psql)}; $x -d prod",
+            "x='a psql'; ${x:2} -d prod",
+            "x=${u:-'a psql'}; ${x:2} -d prod",
+            "x=${u:-\ncase\nfor\nuntil\nselect\n}\n"
+            "${x:1:1}${x:7:1}${x:4:1}${x:2:1}${x:11:1}${x:4:1}"
+            "${x:10:1}${x:3:1}${x:4:1}${x:7:1} x",
+        ],
+    )
+    def test_blocks(self, command: str) -> None:
+        assert _blocks(command=command) is True
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "x=$(git rev-parse HEAD); echo $x",
+            "a=(\nfoo\nbar\n)\nfor t in ruff mypy; do $t src; done",
+            "echo $'it\\'s'; for t in ruff mypy; do $t src; done",
+            # A path ending in `/` names a directory, which cannot be run.
+            "set -- /usr/bin dropdb; $1/$2/ x",
+        ],
+    )
+    def test_allows(self, command: str) -> None:
+        assert _blocks(command=command) is False
+
+    @pytest.mark.parametrize(
+        ("command", "expected"),
+        [
+            ("x=$'\\'; do '", frozenset({"od"})),
+            ("x=$'a\\\\'; do y", frozenset()),
+            ("x=\\$'a'; do y", frozenset()),
+            ("x=\"$\"'a'; do y", frozenset()),
+            ("a=(\ndo\n)", frozenset({"od"})),
+            ("x=${u:-\ndo\n}", frozenset({"od"})),
+            ("a=(x)\ndo y", frozenset()),
+            ("x=${u}\ndo y", frozenset()),
+        ],
+    )
+    def test_keeps_keywords_that_are_data(self, command: str, expected: frozenset[str]) -> None:
+        names = frozenset({"od"})
+
+        assert Unresolved.of(command=command, names=names).spelled == expected
+
+
 class TestUnresolvedPrefixes:
     """Quote removal joins a name to the literal after it: `$p''db` → `$pdb`."""
 
