@@ -38,6 +38,7 @@ from dev10x.core.domain.common.bash_tokens import (
     command_position_re,
     command_segments,
     command_units,
+    fallback_calls,
     git_exec_commands,
     inline_stdin_texts,
     nested_commands,
@@ -366,6 +367,7 @@ def _runs_substitution(*, command: str) -> bool:
 # Keystrokes typed through an opaque runner (cursor moves, history keys)
 # can reorder what was typed, so its letters are judged as a multiset.
 _PSQL_LETTERS = frozenset("psql")
+_PSQL_NAMES = frozenset({"psql"})
 
 _PSQL_PROBE = ProgramProbe.for_program(program="psql")
 # screen and tmux type keystrokes that may spell psql with no `psql` in
@@ -1407,8 +1409,13 @@ def _bq_letters_verdict(*, text: str, pattern: re.Pattern[str]) -> HookResult | 
     Only a readable read-only verb other than ``query`` passes: SQL read
     from letters cannot be trusted.
     """
-    for count, match in enumerate(pattern.finditer(text)):
-        words = _bq_letter_words(text=text, start=match.end())
+    return _bq_calls_verdict(text=text, ends=(match.end() for match in pattern.finditer(text)))
+
+
+def _bq_calls_verdict(*, text: str, ends: Iterable[int]) -> HookResult | None:
+    """Judge the ``bq`` call whose name ends at each of ``ends``."""
+    for count, end in enumerate(ends):
+        words = _bq_letter_words(text=text, start=end)
         if count >= _BQ_LETTERS_MAX_CALLS or words is None:
             return HookResult(message=TOO_COMPLEX_MSG)
         result = _bq_call_verdict(args=words)
@@ -1467,7 +1474,16 @@ def _unreadable_bq_unit_verdict(*, unit: str) -> HookResult | None:
         return result
     if _BQ_QUERY_POSITION_RE.search(unit):
         return HookResult(message=_bq_write_message(detail=BQ_UNTOKENIZABLE_DETAIL))
-    if _COMPUTED_POSITION_RE.search(unit) or shaped_word_in(command=unit, names=_BQ_NAMES):
+    # Keyword and runner positions the regex does not reach (GH-2010 H-E).
+    calls = fallback_calls(text=unit, names=_BQ_NAMES, computed=True)
+    result = _bq_calls_verdict(text=unit, ends=(call.end for call in calls if call.name != "$"))
+    if result:
+        return result
+    if (
+        _COMPUTED_POSITION_RE.search(unit)
+        or any(call.name == "$" for call in calls)
+        or shaped_word_in(command=unit, names=_BQ_NAMES)
+    ):
         return HookResult(message=_bq_write_message(detail=BQ_SHAPED_PROGRAM_DETAIL))
     return None
 
@@ -1621,6 +1637,17 @@ def _pg_write_binary(parts: list[str]) -> str | None:
     return None
 
 
+def _pg_fallback_writes(*, text: str) -> Iterator[str]:
+    """Write binaries an untokenizable ``text`` runs at a keyword or runner
+    position (GH-2010 H-E). pg_restore counts with ``-d``, or when its words
+    run past what the scan copies."""
+    for call in fallback_calls(text=text, names=_PG_BINARIES):
+        if call.name != _PG_RESTORE or call.truncated:
+            yield call.name
+        elif _pg_restore_targets_database([arg.strip("'\"") for arg in call.args]):
+            yield call.name
+
+
 def _pg_write_binaries_in(*, unit: str, budget: _WalkBudget) -> Iterator[str]:
     """Every Postgres write binary ``unit`` runs.
 
@@ -1644,6 +1671,7 @@ def _pg_write_binaries_in(*, unit: str, budget: _WalkBudget) -> Iterator[str]:
             if match:
                 # The match may open on the quote of a runner's command string.
                 yield Path(match.group(0).split()[-1].lstrip("'\"")).name
+            yield from _pg_fallback_writes(text=text)
             continue
         for segment in segments:
             parts = list(segment.argv)
@@ -1802,7 +1830,10 @@ def _computed_target_in(*, unit: str, names: _ComputedNames) -> str | None:
     except UntokenizableCommandError:
         _cap_fallback(text=unit)
         spelled = names_spelled_by(text=unit, names=_COMPUTED_TARGETS)
-        if spelled and _COMPUTED_POSITION_RE.search(unit):
+        if spelled and (
+            _COMPUTED_POSITION_RE.search(unit)
+            or fallback_calls(text=unit, names=frozenset(), computed=True)
+        ):
             return min(spelled)
         shaped = (
             name
@@ -1867,7 +1898,9 @@ def _walk_verdict(*, command: str, word_rule: _WordRule, budget: _WalkBudget) ->
             return HookResult(message=DIRECT_PSQL_MSG)
         if unit.segments is None:
             _cap_fallback(text=unit.text)
-            if _PSQL_COMMAND_POSITION_RE.search(unit.text):
+            if _PSQL_COMMAND_POSITION_RE.search(unit.text) or fallback_calls(
+                text=unit.text, names=_PSQL_NAMES
+            ):
                 return HookResult(message=DIRECT_PSQL_MSG)
             if _hides_a_program(text=unit.text):
                 return HookResult(message=UNTOKENIZABLE_RUNNER_MSG)
