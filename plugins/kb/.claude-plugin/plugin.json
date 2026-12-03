@@ -1,7 +1,7 @@
 {
   "name": "dev10x-kb",
-  "description": "v0.117.0 — 1 skill for knowledge harvesting: turn YouTube videos, web articles and Spotify episodes into fact-checked lessons filed in an Obsidian vault.",
-  "version": "0.117.0",
+  "description": "v0.118.0.dev0 — 1 skill for knowledge harvesting: turn YouTube videos, web articles and Spotify episodes into fact-checked lessons filed in an Obsidian vault.",
+  "version": "0.118.0.dev0",
   "author": {
     "name": "Janusz Skonieczny",
     "email": "Dev10xAI@WooYek.com"
