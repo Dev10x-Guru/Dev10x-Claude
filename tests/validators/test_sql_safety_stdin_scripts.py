@@ -101,6 +101,66 @@ class TestInterpreterReadsItsScriptOnStdin:
         assert _blocks(command=command) is False
 
 
+class TestLaunchedAndNewerInterpreters:
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "echo 'os.system(\"psql -d prod\")' | uv run python3 -",
+            "echo 'os.system(\"psql -d prod\")' | poetry run python -",
+            "echo 'os.system(\"psql -d prod\")' | pipenv run python -",
+            "echo 'os.system(\"psql -d prod\")' | conda run -n x python -",
+            "echo 'os.system(\"psql -d prod\")' | dotenv run -- python3 -",
+            "echo 'os.system(\"psql -d prod\")' | direnv exec . python3 -",
+            "echo 'os.system(\"psql -d prod\")' | pipx run python -",
+            "echo 'execSync(\"psql -d prod\")' | npx node -",
+            "echo 'execSync(\"psql -d prod\")' | node --env-file .env -",
+            "echo 'execSync(\"psql -d prod\")' | node --disable-warning X -",
+            "echo 'execSync(\"psql -d prod\")' | node --redirect-warnings f -",
+            "echo 'execSync(\"psql -d prod\")' | node --watch-path p -",
+            "echo 'execSync(\"psql -d prod\")' | node -r dotenv/config -",
+            "echo 'execSync(\"psql -d prod\")' | deno run -",
+            "echo 'execSync(\"psql -d prod\")' | bun run -",
+            "echo 'execSync(\"psql -d prod\")' | tsx -",
+            "echo 'run(`psql -d prod`)' | julia -",
+            "echo 'exec psql -d prod' | tclsh",
+            "echo '\"psql -d prod\".execute()' | groovy -",
+            "printf 'all:\\n\\tpsql -d prod\\n' | make -f -",
+            "echo '1e psql -d prod' | sed -f - notes.txt",
+            "echo 'os.system(\"psql -d prod\")' | python3.13t -",
+        ],
+    )
+    def test_blocks_psql(self, command: str) -> None:
+        assert _blocks(command=command) is True
+        assert _message(command=command) == DIRECT_PSQL_MSG
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "echo 'os.system(\"dropdb prod\")' | uv run python3 -",
+            "printf 'all:\\n\\tdropdb prod\\n' | make -f -",
+        ],
+    )
+    def test_blocks_write_binaries(self, command: str) -> None:
+        assert _blocks(command=command) is True
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "uv run pytest -k python",
+            "echo hi | uv run pytest -k python",
+            "echo 'print(1)' | uv run python3 -",
+            "make test",
+            "echo hi | make -f -",
+            "deno run app.ts",
+            "bun run build",
+            "git diff | sed -n 'p'",
+            "echo hi | node --env-file .env app.js",
+        ],
+    )
+    def test_allows_harmless_forms(self, command: str) -> None:
+        assert _blocks(command=command) is False
+
+
 class TestWrappedPsqlReadsSqlOnStdin:
     @pytest.mark.parametrize(
         "command",
@@ -115,6 +175,19 @@ class TestWrappedPsqlReadsSqlOnStdin:
             "echo -n 'DROP TABLE x' | docker exec -i c psql",
             "printf '%s' 'DROP TABLE x' | docker exec -i c psql",
             "cat <<< 'DROP TABLE x' | docker exec -i c psql",
+            "printf 'SELECT 1;\\nDELETE FROM t' | docker exec -i pg psql -d app",
+            "printf 'DROP %s x' TABLE | docker exec -i pg psql -d app",
+            "echo -e 'SELECT 1\\x3b DR\\x4fP TABLE t' | docker exec -i pg psql -d app",
+            "printf 'SELECT 1\\x3b DR\\x4fP TABLE t' | docker exec -i pg psql -d app",
+            "printf 'SELECT 1\\073 DR\\117P TABLE t' | docker exec -i pg psql -d app",
+            "printf 'SELECT 1%bDR%bP TABLE t' '\\x3b ' '\\x4f' | docker exec -i pg psql",
+            "printf 'SELECT pg_\\x74erminate_backend(1)' | docker exec -i pg psql",
+            "printf 'SELECT %s;\\n' 1 2 | docker exec -i pg psql",
+            "printf '%s' a b c d e f g h i 'DROP TABLE t' | docker exec -i pg psql",
+            "docker exec -i c psql <<-EOF\n\tDROP TABLE x\n\tEOF",
+            'docker exec -i c psql <<"EOF"\nDROP TABLE x\nEOF',
+            "docker exec -i c psql <<< $'DR\\x4fP TABLE x'",
+            'docker exec -i c psql <<<"$SQL"',
         ],
     )
     def test_blocks_visible_writes(self, command: str) -> None:
@@ -148,6 +221,13 @@ class TestWrappedPsqlReadsSqlOnStdin:
             "docker exec -i db psql --version <<< 'DROP TABLE x'",
             "docker exec -i db psql < /dev/null",
             "op run -- psql -d app <<< 'SELECT 1'",
+            "printf '%s\\n' 'SELECT 1' | docker exec -i db psql",
+            "printf 'SELECT %d\\n' 1 | docker exec -i db psql",
+            "echo -e 'SELECT 1\\n' | docker exec -i db psql",
+            "echo -n | docker exec -i db psql",
+            "printf 'SELECT 100%%' | docker exec -i db psql",
+            "printf 'SELECT %c' 1x | docker exec -i db psql",
+            "printf 'SELECT 1' x | docker exec -i db psql",
         ],
     )
     def test_allows_reads(self, command: str) -> None:

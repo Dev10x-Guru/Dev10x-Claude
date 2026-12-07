@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 import re
 import shlex
+from collections import deque
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -1140,13 +1141,70 @@ def _check_wrapped_psql_stdin(
 
 
 def _printed_sql(*, argv: list[str]) -> list[str]:
+    """What an ``echo`` or ``printf`` producer prints, read both as written
+    and with its escapes decoded and ``printf``'s operands filled in:
+    ``printf 'SELECT 1\\x3b DR\\x4fP …'`` and ``printf 'DR%bP' '\\x4f'``
+    hide a second statement only until they are decoded (GH-2010)."""
     name = Path(argv[0]).name if argv else ""
     if name not in _TEXT_PRINTERS:
         return []
     operands = argv[1:]
     while name == _ECHO and operands and _ECHO_OPTION_RE.fullmatch(operands[0]):
         operands = operands[1:]
-    return [" ".join(operands)] if operands else []
+    if not operands:
+        return []
+    if name == _ECHO:
+        printed = " ".join(operands)
+        return [printed, _decoded_printf_escapes(text=printed)]
+    return [
+        _printf_output(operands=operands, decode=False),
+        _printf_output(operands=operands, decode=True),
+    ]
+
+
+# A printf directive: `%%`, or flags, width, precision and a conversion.
+_PRINTF_DIRECTIVE_RE = re.compile(r"%(?:%|[-+ #0]*\d*(?:\.\d+)?([A-Za-z]))")
+_PRINTF_ESCAPED_ARGUMENT = "b"
+_PRINTF_CHARACTER = "c"
+# printf reuses its format while operands remain; past this many passes
+# the rest are read as plain words, which only over-reads.
+_MAX_PRINTF_PASSES = 8
+
+
+def _decoded_printf_escapes(*, text: str) -> str:
+    return decoded_escapes(text=_LITERAL_BREAK_RE.sub("\n", text))
+
+
+def _printf_output(*, operands: list[str], decode: bool) -> str:
+    """``printf FORMAT ARGS…`` as printed: each directive takes the next
+    operand, ``%b`` decodes its escapes, and the format repeats while
+    operands remain."""
+    format_text = _decoded_printf_escapes(text=operands[0]) if decode else operands[0]
+    remaining = deque(operands[1:])
+    pieces: list[str] = []
+    for _ in range(_MAX_PRINTF_PASSES):
+        consumed = len(remaining)
+        pieces.append(
+            _PRINTF_DIRECTIVE_RE.sub(
+                lambda match: _printf_directive(match=match, remaining=remaining, decode=decode),
+                format_text,
+            )
+        )
+        if not remaining or len(remaining) == consumed:
+            break
+    return "".join([*pieces, *(f" {word}" for word in remaining)])
+
+
+def _printf_directive(*, match: re.Match[str], remaining: deque[str], decode: bool) -> str:
+    conversion = match.group(1)
+    if conversion is None:
+        return "%"
+    value = remaining.popleft() if remaining else ""
+    if conversion == _PRINTF_ESCAPED_ARGUMENT and decode:
+        return _decoded_printf_escapes(text=value)
+    if conversion == _PRINTF_CHARACTER:
+        return value[:1]
+    return value
 
 
 def _wrapped_sql_verdict(*, statements: list[str]) -> HookResult | None:
