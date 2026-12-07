@@ -1782,7 +1782,35 @@ _TMUX_GLOBAL_COMMAND_OPTIONS = frozenset({"-c"})
 _TMUX_GLOBAL_VALUE_OPTIONS = frozenset({"-c", "-f", "-L", "-S", "-T"})
 _TMUX_SERVER_OPTIONS = frozenset({"-L", "-S"})
 _TMUX_TARGET_OPTIONS = frozenset({"-t", "-b"})
-_SCREEN_TARGET_OPTIONS = frozenset({"-S", "-p"})
+_SCREEN_TARGET_OPTIONS = frozenset({"-S", "-p", "-r", "-x"})
+# Commands that move the focus, so a later piece typed without `-t`
+# lands in a pane the reader cannot name (GH-2010).
+_TMUX_FOCUS_ALIASES = {
+    "selectp": "select-pane",
+    "selectw": "select-window",
+    "next": "next-window",
+    "prev": "previous-window",
+    "last": "last-window",
+    "lastp": "last-pane",
+    "switchc": "switch-client",
+    "swapp": "swap-pane",
+    "swapw": "swap-window",
+    "rotatew": "rotate-window",
+    "joinp": "join-pane",
+    "movep": "move-pane",
+    "breakp": "break-pane",
+    "killp": "kill-pane",
+    "killw": "kill-window",
+    "attach": "attach-session",
+    "neww": "new-window",
+    "splitw": "split-window",
+    "new": "new-session",
+}
+_TMUX_FOCUS_COMMANDS = frozenset(_TMUX_FOCUS_ALIASES.values())
+_SCREEN_FOCUS_COMMANDS = frozenset(
+    {"select", "next", "prev", "other", "focus", "screen", "split", "remove", "kill", "only"}
+)
+_UNKNOWN_TARGET = "?"
 # Units are visited in stack order, not text order, so up to this many
 # typing units are replayed in every order (4! = 24 lines at most).
 _MAX_REORDERED_UNITS = 4
@@ -2132,7 +2160,22 @@ def _tmux_pieces(*, parts: list[str]) -> list[tuple[str, list[str]]]:
         if typed is not None:
             target = _option_values(parts=chunk[subcommand:], options=_TMUX_TARGET_OPTIONS)
             pieces.append((f"tmux:{server}:{target}", typed[0]))
+        elif _tmux_moves_focus(chunk=chunk, first=position == 0):
+            pieces.append((f"tmux:{server}:{_UNKNOWN_TARGET}", []))
     return pieces
+
+
+def _tmux_moves_focus(*, chunk: list[str], first: bool) -> bool:
+    idx = (
+        _skip_options(parts=chunk, idx=0, value_options=_TMUX_GLOBAL_VALUE_OPTIONS) if first else 0
+    )
+    if idx >= len(chunk):
+        return False
+    token = chunk[idx]
+    # Any prefix counts: over-reading only adds the letters line.
+    return token in _TMUX_FOCUS_ALIASES or any(
+        name.startswith(token) for name in _TMUX_FOCUS_COMMANDS
+    )
 
 
 def _legacy_tmux_command(*, parts: list[str]) -> str:
@@ -2242,6 +2285,15 @@ def _screen_pieces(*, parts: list[str], budget: ExpansionBudget) -> list[list[st
     return pieces
 
 
+def _screen_moves_focus(*, parts: list[str]) -> bool:
+    """``-X select 1`` and the like switch the window later stuffs reach.
+
+    Any word in the focus set counts, also inside ``-X eval '…'`` or a
+    payload: over-reading only adds the letters line.
+    """
+    return any(word in _SCREEN_FOCUS_COMMANDS for token in parts[1:] for word in token.split())
+
+
 def _screen_commands(*, parts: list[str], budget: ExpansionBudget) -> list[NestedCommand]:
     return [_typed(keys=keys) for keys in _screen_pieces(parts=parts, budget=budget)]
 
@@ -2261,6 +2313,8 @@ def _keystroke_pieces(*, parts: list[str], budget: ExpansionBudget) -> list[tupl
             pieces.extend(
                 (f"screen:{session}", keys) for keys in _screen_pieces(parts=stage, budget=budget)
             )
+            if _screen_moves_focus(parts=stage):
+                pieces.append((f"screen:{session}:{_UNKNOWN_TARGET}", []))
         elif name == "tmux":
             pieces.extend(_tmux_pieces(parts=stage))
     return pieces
@@ -2290,12 +2344,17 @@ def typed_streams(
 
     ``units`` holds each unit's segment argvs. ``tmux send-keys ps; tmux
     send-keys ql Enter`` types ``psql`` although neither call does, so
-    every piece is replayed in order. The replay cannot be trusted when
-    pieces come from more than one unit (their order is not textual), or
-    when an erase or kill key may hit another pane or buffer. Then the
-    typed letters, erasures ignored, are added as an opaque line, which
-    DX004 judges as a multiset. Empty when fewer than two pieces are typed:
-    one piece is already judged on its own by :func:`nested_commands`.
+    every piece is replayed in order. Pieces aimed at several panes,
+    buffers or sessions are also replayed per target, so text typed
+    elsewhere does not hide a line (GH-2010). The replay cannot be trusted
+    when pieces come from more than one unit (their order is not textual),
+    when they reach more than one target, or when a focus change
+    (``select-pane``, ``screen -X select``) leaves a piece's pane unknown.
+    Then the typed letters, erasures ignored, are added as an opaque line,
+    which DX004 judges as a multiset. Empty when fewer than two pieces are
+    typed: one piece is already judged on its own by
+    :func:`nested_commands`. Each key lands in one target's line, so the
+    extra lines cost ``O(keys)``.
 
     Every key read is charged to ``screen_budget``; pass the one budget
     a whole command's walk shares, or a fresh one is used (GH-2017).
@@ -2309,21 +2368,26 @@ def typed_streams(
         ]
         for segments in units
     ]
-    pieces = [piece for group in grouped for piece in group]
+    pieces = [piece for group in grouped for piece in group if piece[1]]
     if len(pieces) < 2:
         return []
     keys = [key for _, piece in pieces for key in piece]
     streams = [_typed(keys=keys)]
-    typing_groups = [group for group in grouped if group]
+    typing_groups = [[piece for piece in group if piece[1]] for group in grouped]
+    typing_groups = [group for group in typing_groups if group]
     spans_units = len(typing_groups) > 1
     if spans_units and len(typing_groups) <= _MAX_REORDERED_UNITS:
         streams.extend(
             _typed(keys=[key for group in order for _, piece in group for key in piece])
             for order in permutations(typing_groups)
         )
-    targets = {target for target, _ in pieces}
-    erases_elsewhere = len(targets) > 1 and any(_is_editing_key(key=key) for key in keys)
-    if spans_units or erases_elsewhere:
+    by_target: dict[str, list[str]] = {}
+    for target, piece in pieces:
+        by_target.setdefault(target, []).extend(piece)
+    if len(by_target) > 1:
+        streams.extend(_typed(keys=target_keys) for target_keys in by_target.values())
+    focus_moves = any(not piece for group in grouped for _, piece in group)
+    if spans_units or len(by_target) > 1 or focus_moves:
         letters = "".join(key for key in keys if _is_literal_key(key=key))
         streams.append(NestedCommand(command=letters, opaque=True))
     return streams
