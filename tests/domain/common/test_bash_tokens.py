@@ -943,6 +943,72 @@ class TestNestedCommands:
 
         assert NestedCommand(command=line) in typed_stream(segments=segments)
 
+    def test_literal_send_keys_types_key_names_as_letters(self) -> None:
+        segments = [("tmux", "send-keys", "-l", "ps"), ("tmux", "send-keys", "-l", "C-u", "ql")]
+
+        assert typed_stream(segments=segments) == [NestedCommand(command="psC-uql")]
+
+    def test_legacy_reading_keeps_the_word_after_send_keys_literal_flag(self) -> None:
+        nested = nested_commands(parts=split_tokens(command="tmux send-keys -l 'psql -d x' Enter"))
+
+        assert NestedCommand(command="psql -d x") in nested
+
+    @pytest.mark.parametrize(
+        ("command", "expected"),
+        [
+            ("tmux 'send-keys psql Enter'", "tmux send-keys psql Enter"),
+            ("tmux if-shell true 'send-keys psql'", "tmux send-keys psql"),
+            ("tmux if-shell 'psql -d x' ''", "psql -d x"),
+            ("tmux bind-key -T root x send-keys psql", "tmux send-keys psql"),
+        ],
+    )
+    def test_tmux_command_strings_nest_a_tmux_command(self, command: str, expected: str) -> None:
+        nested = nested_commands(parts=split_tokens(command=command))
+
+        assert expected in [candidate.command for candidate in nested]
+
+    @pytest.mark.parametrize("count", [8, 64, 512])
+    def test_carried_commands_stay_linear(self, count: int) -> None:
+        """Each carrier argument is read once, so the readings cost O(words)."""
+        words = [f"w{index}" for index in range(count)]
+
+        nested = nested_commands(parts=["tmux", "if-shell", *words])
+
+        assert len(nested) <= count + 2
+        assert sum(len(candidate.command) for candidate in nested) <= 2 * len(" ".join(words))
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "tmux send-keys ps; TMUX_PANE=%3 tmux send-keys x; tmux send-keys ql",
+            "tmux send-keys ps; env -i tmux send-keys x; tmux send-keys ql",
+            "tmux send-keys ps; tmux source-file f; tmux send-keys ql",
+            "tmux send-keys ps; tmux send-keys -K x; tmux send-keys ql",
+            "tmux send-keys -t $P ps; tmux send-keys -t $P ql",
+            "tmux send-keys ps; tmux if-shell true 'display hi'; tmux send-keys ql",
+            "tmux send-keys ps; tmux 'display hi'; tmux send-keys ql",
+        ],
+    )
+    def test_unknown_targets_add_the_letter_line(self, command: str) -> None:
+        segments = [segment.argv for segment in command_segments(command=command)]
+
+        streams = typed_stream(segments=segments)
+
+        assert streams[-1].opaque
+
+    @pytest.mark.parametrize(
+        ("command", "letters"),
+        [
+            ("screen -X stuff ps; screen -dS b -X stuff z; screen -X stuff ql", "pszql"),
+            ("tmux send-keys ps; tmux -2L x send-keys z; tmux send-keys ql", "pszql"),
+            ("tmux send-keys ps; tmux send-keys -Rt b z; tmux send-keys ql", "pszql"),
+        ],
+    )
+    def test_bundled_target_options_name_a_target(self, command: str, letters: str) -> None:
+        segments = [segment.argv for segment in command_segments(command=command)]
+
+        assert NestedCommand(command=letters, opaque=True) in typed_stream(segments=segments)
+
     def test_one_target_with_a_focus_change_keeps_one_replay(self) -> None:
         segments = [
             segment.argv

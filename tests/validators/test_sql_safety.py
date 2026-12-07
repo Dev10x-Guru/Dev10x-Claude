@@ -1347,6 +1347,122 @@ class TestKeystrokeStreams:
         assert result is not None
 
     @pytest.mark.parametrize(
+        "command",
+        [
+            "tmux send-keys ps; TMUX_TMPDIR=/tmp/o tmux send-keys C-u; "
+            "tmux send-keys 'ql -c \"drop table t\"' Enter",
+            "tmux send-keys ps; TMUX_PANE=%3 tmux send-keys C-u; tmux send-keys ql Enter",
+            "tmux send-keys ps; TMUX=/tmp/o,1,0 tmux send-keys C-u; tmux send-keys ql Enter",
+            "tmux send-keys ps; env TMUX_PANE=%3 tmux send-keys C-u; tmux send-keys ql Enter",
+            "tmux send-keys ps; env -u TMUX tmux send-keys C-u; tmux send-keys ql Enter",
+            "tmux send-keys ps; env -i tmux send-keys C-u; tmux send-keys ql Enter",
+            "tmux send-keys ps; sudo tmux send-keys C-u; tmux send-keys ql Enter",
+            "tmux send-keys ps; export TMUX_PANE=%3; tmux send-keys C-u; unset TMUX_PANE; "
+            "tmux send-keys ql Enter",
+            "screen -X stuff ps; STY=x screen -X stuff '^U'; screen -X stuff 'ql\\n'",
+            "screen -X stuff ps; SCREENDIR=/tmp/s screen -X stuff '^U'; screen -X stuff 'ql\\n'",
+            'tmux send-keys -t "$P" ps; P=b; tmux send-keys -t "$P" C-u; P=a; '
+            'tmux send-keys -t "$P" ql Enter',
+        ],
+    )
+    def test_retargeting_by_environment_fails_closed(
+        self, validator: SqlSafetyValidator, command: str
+    ) -> None:
+        """An env change or an unreadable target leaves a piece's pane unknown."""
+        result = validator.validate(inp=_make_input(command=command))
+
+        assert result is not None
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "tmux send-keys ps; tmux send-keys -l \"ql -c 'drop table t' ;\"; "
+            "tmux send-keys -l C-c; tmux send-keys Enter",
+            "tmux send-keys ps; tmux send-keys -l ql; tmux send-keys -lt a BSpace; "
+            "tmux send-keys -t a -l C-u; tmux send-keys Enter",
+        ],
+    )
+    def test_literal_send_keys_types_key_names_as_text(
+        self, validator: SqlSafetyValidator, command: str
+    ) -> None:
+        """`send-keys -l` types `C-c` and `BSpace` as text, not as keys."""
+        result = validator.validate(inp=_make_input(command=command))
+
+        assert result is not None
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "screen -X stuff ps; screen -dS b -X stuff '^U'; screen -X stuff 'ql\\n'",
+            "screen -X stuff ps; screen -dmSb -X stuff '^U'; screen -X stuff 'ql\\n'",
+            "tmux send-keys ps; tmux -2L x send-keys C-u; tmux send-keys ql Enter",
+            "tmux send-keys ps; tmux send-keys -Rt b C-u; tmux send-keys ql Enter",
+        ],
+    )
+    def test_bundled_target_options_name_a_target(
+        self, validator: SqlSafetyValidator, command: str
+    ) -> None:
+        """A target option inside a short-option bundle still names a target."""
+        result = validator.validate(inp=_make_input(command=command))
+
+        assert result is not None
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "tmux 'send-keys psql Enter'",
+            "tmux 'send-keys ps'; tmux 'send-keys ql Enter'",
+            "tmux if-shell true 'send-keys psql Enter'",
+            "tmux if-shell 'psql -c \"drop table t\"' ''",
+            "tmux confirm-before 'send-keys psql Enter'",
+            "tmux set-hook -g after-new-window 'send-keys psql Enter'",
+            "tmux bind-key x send-keys psql Enter",
+            "tmux command-prompt 'send-keys dropdb Space x Enter'",
+            "tmux send-keys ps; tmux source-file /tmp/k; tmux send-keys C-u; "
+            "tmux send-keys ql Enter",
+        ],
+    )
+    def test_tmux_command_strings_and_carriers_are_read(
+        self, validator: SqlSafetyValidator, command: str
+    ) -> None:
+        """tmux parses a command string, and carriers run tmux commands."""
+        result = validator.validate(inp=_make_input(command=command))
+
+        assert result is not None
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "tmux send-keys ps; tmux find-window x; tmux send-keys C-u; tmux send-keys ql Enter",
+            "tmux send-keys ps; tmux choose-tree; tmux send-keys C-u; tmux send-keys ql Enter",
+            "tmux send-keys ps; tmux linkw -s a; tmux send-keys C-u; tmux send-keys ql Enter",
+            "tmux send-keys ps; tmux movew -t 2; tmux send-keys C-u; tmux send-keys ql Enter",
+            "tmux send-keys ps; tmux kill-session; tmux send-keys C-u; tmux send-keys ql Enter",
+            "tmux send-keys ps; tmux copy-mode; tmux send-keys C-u; tmux send-keys ql Enter",
+            "tmux send-keys ps; tmux send-keys -K C-u; tmux send-keys ql Enter",
+        ],
+    )
+    def test_more_focus_commands_fail_closed(
+        self, validator: SqlSafetyValidator, command: str
+    ) -> None:
+        result = validator.validate(inp=_make_input(command=command))
+
+        assert result is not None
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="GH-2010: bq letters are not judged across keystroke calls yet",
+    )
+    def test_bq_split_across_keystroke_calls_is_refused(
+        self, validator: SqlSafetyValidator
+    ) -> None:
+        command = "tmux send-keys b; tmux send-keys 'q rm -f ds.t' Enter"
+
+        result = validator.validate(inp=_make_input(command=command))
+
+        assert result is not None
+
+    @pytest.mark.parametrize(
         ("command", "binary"),
         [
             (
@@ -1435,6 +1551,13 @@ class TestKeystrokeStreams:
             "screen -X select 1; screen -X stuff 'ls\\n'; screen -X stuff 'make\\n'",
             "eval 'tmux send-keys -l make'; tmux send-keys -l ' test' Enter; "
             "tmux send-keys -t b 'ls' Enter",
+            "tmux send-keys -l 'hello'",
+            "TMUX_TMPDIR=/tmp/x tmux ls",
+            "TMUX_TMPDIR=/tmp/x tmux send-keys -t a 'ls' Enter",
+            "tmux if-shell true 'display hi'",
+            "screen -dmS build make",
+            "tmux bind-key x send-keys 'make test' Enter",
+            "tmux 'send-keys ls Enter'",
         ],
     )
     def test_allows_harmless_keystroke_streams(
