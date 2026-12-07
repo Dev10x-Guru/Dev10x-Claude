@@ -1763,11 +1763,13 @@ _TMUX_ALIASES = {
     "bind": "bind-key",
     "confirm": "confirm-before",
     "menu": "display-menu",
+    "source": "source-file",
 }
 _TMUX_COMMAND_NAMES = frozenset(_TMUX_ALIASES.values()) | {
     "command-prompt",
     "set-hook",
     "load-buffer",
+    "source-file",
 }
 _TMUX_SHELL_COMMANDS = frozenset(
     {"new-session", "new-window", "split-window", "respawn-pane", "respawn-window", "run-shell"}
@@ -1805,12 +1807,41 @@ _TMUX_FOCUS_ALIASES = {
     "neww": "new-window",
     "splitw": "split-window",
     "new": "new-session",
+    "findw": "find-window",
+    "linkw": "link-window",
+    "unlinkw": "unlink-window",
+    "movew": "move-window",
 }
-_TMUX_FOCUS_COMMANDS = frozenset(_TMUX_FOCUS_ALIASES.values())
+_TMUX_FOCUS_COMMANDS = frozenset(_TMUX_FOCUS_ALIASES.values()) | {
+    "copy-mode",
+    "choose-tree",
+    "choose-window",
+    "choose-session",
+    "choose-client",
+    "kill-session",
+    "kill-server",
+}
 _SCREEN_FOCUS_COMMANDS = frozenset(
     {"select", "next", "prev", "other", "focus", "screen", "split", "remove", "kill", "only"}
+    | {"at", "source"}
 )
 _UNKNOWN_TARGET = "?"
+# A target computed at run time cannot be compared with another one.
+_UNREADABLE_TARGET_MARKS = ("$", "`")
+# tmux commands that run tmux commands given as arguments (GH-2010).
+_TMUX_BIND_KEY = "bind-key"
+_TMUX_BIND_VALUE_OPTIONS = frozenset({"-T", "-N"})
+_TMUX_SOURCE_FILE = "source-file"
+_TMUX_CARRIERS = frozenset(
+    {"if-shell", "confirm-before", "command-prompt", "set-hook", _TMUX_BIND_KEY}
+    | {"display-menu", "run-shell"}
+)
+# What a terminal multiplexer reads from the environment to pick its
+# server, session or pane; setting or unsetting it retargets the keys.
+_TERMINAL_ENV_RE = re.compile(r"^(?:-u|--unset=?)?(?:TMUX\w*|STY|SCREENDIR)(?:\+?=|$)")
+# Wrappers that start the program with a reset environment.
+_ENV_RESETTING_WRAPPERS = frozenset({"sudo", "doas", "su", "runuser", "pkexec", "sg", "chroot"})
+_ENV_CLEARING_OPTIONS = frozenset({"-", "-i", "--ignore-environment"})
 # Units are visited in stack order, not text order, so up to this many
 # typing units are replayed in every order (4! = 24 lines at most).
 _MAX_REORDERED_UNITS = 4
@@ -2099,13 +2130,21 @@ def tmux_command_name(*, token: str) -> str:
     return matches[0] if len(matches) == 1 else token
 
 
+def _tmux_send_flags(*, chunk: list[str], subcommand: int) -> tuple[int, str]:
+    """Where a ``send-keys`` chunk's key words start, and its flag letters."""
+    idx = _skip_options(parts=chunk, idx=subcommand + 1, value_options=_TMUX_SEND_VALUE_OPTIONS)
+    flags = "".join(token[1:] for token in chunk[subcommand + 1 : idx] if token.startswith("-"))
+    return idx, flags
+
+
 def _tmux_chunk_keys(*, chunk: list[str], subcommand: int) -> tuple[list[str], list[str]] | None:
     """Keys a ``send-keys`` or ``set-buffer`` chunk types, and its words.
 
     tmux sends each word as a key name or as literal text, with no blank
-    between words, so ``ps ql Enter`` types ``psql``. ``set-buffer`` data
-    is counted as typed, since ``paste-buffer`` types it into a pane.
-    ``None`` for any other chunk.
+    between words, so ``ps ql Enter`` types ``psql``. Under ``-l`` every
+    word is literal text, so ``C-c`` types three letters (GH-2010).
+    ``set-buffer`` data is counted as typed, since ``paste-buffer`` types
+    it into a pane. ``None`` for any other chunk.
     """
     name = tmux_command_name(token=chunk[subcommand])
     if name == _TMUX_SET_BUFFER:
@@ -2115,10 +2154,21 @@ def _tmux_chunk_keys(*, chunk: list[str], subcommand: int) -> tuple[list[str], l
         return list("".join(chunk[idx:])), chunk[idx:]
     if name != _TMUX_SEND_KEYS:
         return None
-    idx = _skip_options(parts=chunk, idx=subcommand + 1, value_options=_TMUX_SEND_VALUE_OPTIONS)
-    flags = "".join(token[1:] for token in chunk[subcommand + 1 : idx] if token.startswith("-"))
+    idx, flags = _tmux_send_flags(chunk=chunk, subcommand=subcommand)
     words = chunk[idx:]
-    return (_hex_keys(words=words) if "H" in flags else words), words
+    if "H" in flags:
+        return _hex_keys(words=words), words
+    if "l" in flags:
+        return list("".join(words)), words
+    return words, words
+
+
+def _tmux_command_index(*, chunk: list[str], first: bool) -> int:
+    """Index of the chunk's command word: past tmux's global options in
+    the first chunk, the first word in any later one."""
+    if not first:
+        return 0
+    return _skip_options(parts=chunk, idx=0, value_options=_TMUX_GLOBAL_VALUE_OPTIONS)
 
 
 def _tmux_subcommand(*, chunk: list[str], first: bool) -> int | None:
@@ -2127,9 +2177,7 @@ def _tmux_subcommand(*, chunk: list[str], first: bool) -> int | None:
     Only the first word after tmux's global options names the command,
     so an option value (`-L ru`) is never read as a prefix (GH-2001).
     """
-    idx = (
-        _skip_options(parts=chunk, idx=0, value_options=_TMUX_GLOBAL_VALUE_OPTIONS) if first else 0
-    )
+    idx = _tmux_command_index(chunk=chunk, first=first)
     wanted = _TMUX_SHELL_COMMANDS | {_TMUX_SEND_KEYS, _TMUX_SET_BUFFER}
     if idx < len(chunk) and tmux_command_name(token=chunk[idx]) in wanted:
         return idx
@@ -2137,45 +2185,108 @@ def _tmux_subcommand(*, chunk: list[str], first: bool) -> int | None:
 
 
 def _option_values(*, parts: list[str], options: frozenset[str]) -> str:
-    """Every value ``options`` take in ``parts``, spaced or attached, joined."""
+    """Every value ``options`` take in ``parts``, joined: spaced, attached,
+    or ending a short-option bundle (``-dS name``, ``-2L x``; GH-2010)."""
     values: list[str] = []
     for idx, token in enumerate(parts):
-        if token in options and idx + 1 < len(parts):
-            values.append(parts[idx + 1])
-        elif len(token) > 2 and token[:2] in options:
-            values.append(token[2:])
+        following = parts[idx + 1] if idx + 1 < len(parts) else ""
+        if token in options:
+            values.append(following)
+            continue
+        position = _bundle_value_index(token=token, value_options=options)
+        if position is not None:
+            values.append(token[position + 1 :] or following)
     return "|".join(values)
+
+
+def _is_unreadable(*, value: str) -> bool:
+    return any(mark in value for mark in _UNREADABLE_TARGET_MARKS)
 
 
 def _tmux_pieces(*, parts: list[str]) -> list[tuple[str, list[str]]]:
     """``(target, keys)`` for each chunk that types; the target names the
-    server, pane or buffer the keys go to."""
+    server, pane or buffer the keys go to.
+
+    An empty piece with an unknown target is added when a chunk may send
+    later keys elsewhere (a focus change, a carrier, a command string, a
+    sourced file, ``send-keys -K``) or a target is computed (GH-2010).
+    """
     server = _option_values(parts=parts, options=_TMUX_SERVER_OPTIONS)
+    unknown = _is_unreadable(value=server)
     pieces: list[tuple[str, list[str]]] = []
     for position, chunk in enumerate(_tmux_chunks(parts=parts)):
-        subcommand = _tmux_subcommand(chunk=chunk, first=position == 0)
+        first = position == 0
+        subcommand = _tmux_subcommand(chunk=chunk, first=first)
         typed = (
             None if subcommand is None else _tmux_chunk_keys(chunk=chunk, subcommand=subcommand)
         )
-        if typed is not None:
-            target = _option_values(parts=chunk[subcommand:], options=_TMUX_TARGET_OPTIONS)
-            pieces.append((f"tmux:{server}:{target}", typed[0]))
-        elif _tmux_moves_focus(chunk=chunk, first=position == 0):
-            pieces.append((f"tmux:{server}:{_UNKNOWN_TARGET}", []))
+        if subcommand is None or typed is None:
+            unknown = unknown or _tmux_hides_a_target(
+                chunk=chunk, idx=_tmux_command_index(chunk=chunk, first=first)
+            )
+            continue
+        target = _option_values(parts=chunk[subcommand:], options=_TMUX_TARGET_OPTIONS)
+        _, flags = _tmux_send_flags(chunk=chunk, subcommand=subcommand)
+        unknown = unknown or _is_unreadable(value=target) or "K" in flags
+        pieces.append((f"tmux:{server}:{target}", typed[0]))
+    if unknown:
+        pieces.append((f"tmux:{server}:{_UNKNOWN_TARGET}", []))
     return pieces
 
 
-def _tmux_moves_focus(*, chunk: list[str], first: bool) -> bool:
-    idx = (
-        _skip_options(parts=chunk, idx=0, value_options=_TMUX_GLOBAL_VALUE_OPTIONS) if first else 0
-    )
+def _tmux_hides_a_target(*, chunk: list[str], idx: int) -> bool:
     if idx >= len(chunk):
         return False
     token = chunk[idx]
-    # Any prefix counts: over-reading only adds the letters line.
-    return token in _TMUX_FOCUS_ALIASES or any(
-        name.startswith(token) for name in _TMUX_FOCUS_COMMANDS
+    if any(blank in token for blank in " \t\n"):
+        return True
+    name = tmux_command_name(token=token)
+    # Any focus prefix counts: over-reading only adds the letters line.
+    return (
+        name in _TMUX_CARRIERS
+        or name == _TMUX_SOURCE_FILE
+        or token in _TMUX_FOCUS_ALIASES
+        or any(focus.startswith(token) for focus in _TMUX_FOCUS_COMMANDS)
     )
+
+
+def _tmux_carried_commands(*, chunk: list[str], idx: int) -> list[NestedCommand]:
+    """What a chunk hands to tmux's own parser (GH-2010).
+
+    ``tmux 'send-keys ps'`` is a command string. ``if-shell``,
+    ``confirm-before``, ``set-hook``, ``bind-key`` and the other carriers
+    run tmux commands given as arguments, and some run a shell command,
+    so each argument is read both ways.
+    """
+    if idx >= len(chunk):
+        return []
+    token = chunk[idx]
+    if any(blank in token for blank in " \t\n"):
+        rest = shlex.join(chunk[idx + 1 :])
+        return [NestedCommand(command=f"tmux {token} {rest}".rstrip())]
+    name = tmux_command_name(token=token)
+    if name not in _TMUX_CARRIERS:
+        return []
+    carried = [
+        _carried_command(text=word)
+        for word in chunk[idx + 1 :]
+        if word.strip() and not word.startswith("-")
+    ]
+    if name == _TMUX_BIND_KEY:
+        start = _skip_options(parts=chunk, idx=idx + 1, value_options=_TMUX_BIND_VALUE_OPTIONS)
+        if start + 1 < len(chunk):
+            carried.append(_carried_command(text=shlex.join(chunk[start + 1 :])))
+    return carried
+
+
+def _carried_command(*, text: str) -> NestedCommand:
+    """``text`` as tmux runs it: a tmux command when it opens with one,
+    otherwise a shell command (``if-shell``'s condition, ``run-shell``)."""
+    words = split_tokens(command=text)
+    name = tmux_command_name(token=words[0]) if words else ""
+    if name in _TMUX_COMMAND_NAMES or name in _TMUX_FOCUS_COMMANDS:
+        return NestedCommand(command=f"tmux {text}")
+    return NestedCommand(command=text)
 
 
 def _legacy_tmux_command(*, parts: list[str]) -> str:
@@ -2185,7 +2296,13 @@ def _legacy_tmux_command(*, parts: list[str]) -> str:
     )
     if subcommand is None:
         return ""
-    idx = _skip_options(parts=parts, idx=subcommand + 1, value_options=_TMUX_VALUE_OPTIONS)
+    # `send-keys -l` is a flag, not an option taking the next word.
+    value_options = (
+        _TMUX_SEND_VALUE_OPTIONS
+        if tmux_command_name(token=parts[subcommand]) == _TMUX_SEND_KEYS
+        else _TMUX_VALUE_OPTIONS
+    )
+    idx = _skip_options(parts=parts, idx=subcommand + 1, value_options=value_options)
     words = [word for word in parts[idx:] if word not in _LEGACY_TMUX_KEY_NAMES]
     return " ".join(words)
 
@@ -2207,6 +2324,11 @@ def _tmux_chunks(*, parts: list[str]) -> list[list[str]]:
 def _tmux_commands(*, parts: list[str]) -> list[NestedCommand]:
     commands = [NestedCommand(command=_legacy_tmux_command(parts=parts))]
     for position, chunk in enumerate(_tmux_chunks(parts=parts)):
+        commands.extend(
+            _tmux_carried_commands(
+                chunk=chunk, idx=_tmux_command_index(chunk=chunk, first=position == 0)
+            )
+        )
         subcommand = _tmux_subcommand(chunk=chunk, first=position == 0)
         if position == 0:
             head = ["tmux", *chunk[: len(chunk) if subcommand is None else subcommand]]
@@ -2306,18 +2428,46 @@ def _runner_stages(*, parts: list[str]) -> list[list[str]]:
 
 def _keystroke_pieces(*, parts: list[str], budget: ExpansionBudget) -> list[tuple[str, list[str]]]:
     pieces: list[tuple[str, list[str]]] = []
-    for stage in _runner_stages(parts=parts):
-        name = stage[0].rsplit("/", 1)[-1] if stage else ""
+    stages = _runner_stages(parts=parts)
+    for stage in stages:
+        name = _stage_name(stage=stage)
         if name == "screen":
             session = _option_values(parts=stage, options=_SCREEN_TARGET_OPTIONS)
             pieces.extend(
                 (f"screen:{session}", keys) for keys in _screen_pieces(parts=stage, budget=budget)
             )
-            if _screen_moves_focus(parts=stage):
+            if _screen_moves_focus(parts=stage) or _is_unreadable(value=session):
                 pieces.append((f"screen:{session}:{_UNKNOWN_TARGET}", []))
         elif name == "tmux":
             pieces.extend(_tmux_pieces(parts=stage))
+    if _retargets_terminal(parts=parts, stages=stages):
+        pieces.append((f"env:{_UNKNOWN_TARGET}", []))
     return pieces
+
+
+def _stage_name(*, stage: list[str]) -> str:
+    return stage[0].rsplit("/", 1)[-1] if stage else ""
+
+
+def _retargets_terminal(*, parts: list[str], stages: list[list[str]]) -> bool:
+    """Whether a segment may change which tmux or screen keys reach (GH-2010).
+
+    ``TMUX_PANE=%3 tmux …``, ``export TMUX=…``, ``unset STY`` and ``env -u
+    TMUX`` change it through the environment; ``env -i`` and ``sudo``
+    start the multiplexer with a reset one.
+    """
+    if any(_TERMINAL_ENV_RE.match(token) for token in parts):
+        return True
+    if _stage_name(stage=stages[-1]) not in ("tmux", "screen"):
+        return False
+    wrappers = [_stage_name(stage=stage) for stage in stages[:-1]]
+    clears = any(
+        token in _ENV_CLEARING_OPTIONS
+        for stage in stages[:-1]
+        if _stage_name(stage=stage) == "env"
+        for token in stage[1:]
+    )
+    return clears or any(name in _ENV_RESETTING_WRAPPERS for name in wrappers)
 
 
 def _is_editing_key(*, key: str) -> bool:
