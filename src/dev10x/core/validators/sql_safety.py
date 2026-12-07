@@ -29,6 +29,7 @@ from dev10x.core.domain import HookInput, HookResult
 from dev10x.core.domain.common.bash_tokens import (
     ANY_CASE_ENV_VAR_RE,
     SHAPED_CALL,
+    STDIN_INTERPRETER_PATTERN,
     STDIN_READER_NAMES,
     SUBSTITUTION_WORD,
     CommandSegment,
@@ -44,6 +45,7 @@ from dev10x.core.domain.common.bash_tokens import (
     fallback_calls,
     git_exec_commands,
     inline_stdin_texts,
+    interpreter_reads_stdin,
     nested_commands,
     process_substitution_bodies,
     reads_stdin_script,
@@ -789,7 +791,12 @@ def _script_commands(*, segment: CommandSegment) -> list[str]:
 # only gates the structured read below, so an over-match costs one pass.
 _STDIN_FEED_RE = re.compile(r"\||<|>\(")
 _STDIN_READER_PROBE = ProgramProbe.for_program(
-    program="|".join(sorted(re.escape(name) for name in STDIN_READER_NAMES if name != "."))
+    program="|".join(
+        [
+            *sorted(re.escape(name) for name in STDIN_READER_NAMES if name != "."),
+            STDIN_INTERPRETER_PATTERN,
+        ]
+    )
 )
 _DOT_SOURCER_RE = re.compile(r"(?:^|[\s|;&(])\.\s")
 # printf and `echo -e` turn these into a line break or blank.
@@ -855,6 +862,8 @@ def _stdin_payloads(
             payloads.append(("\n".join(_script_lines(producers=producers, fed=fed)), False))
             if producers:
                 payloads.append((_printed_text(producers=producers), True))
+            if fed and any(interpreter_reads_stdin(parts=reading) for reading in readings):
+                payloads.append(("\n".join(fed), True))
         if xargs:
             payloads.extend(_xargs_payloads(xargs=xargs, producers=producers, fed=fed))
         budget.charge(size=sum(len(text) for text, _ in payloads[added:]))
@@ -1077,6 +1086,79 @@ def _scan_psql_options(args: list[str]) -> tuple[list[str], bool]:
     return statements, reads_file
 
 
+# psql runs no stdin script when it lists databases or prints its
+# version or help.
+_PSQL_NO_SCRIPT_LONG = frozenset({"--list", "--version", "--help"})
+_PSQL_NO_SCRIPT_LETTERS = frozenset("lV?")
+# Producers whose output is their own operands, so the SQL they feed
+# is visible; `echo -n`/`-e` options are not part of it.
+_ECHO = "echo"
+_TEXT_PRINTERS = frozenset({_ECHO, "printf"})
+_ECHO_OPTION_RE = re.compile(r"-[neE]+")
+
+
+def _psql_reads_stdin(*, args: list[str]) -> bool:
+    """psql reads SQL from stdin when no ``-c``/``-f`` gives it any and it
+    is not only listing databases or printing its version or help."""
+    statements, reads_file = _scan_psql_options(args)
+    if statements or reads_file:
+        return False
+    return not any(
+        arg.partition("=")[0] in _PSQL_NO_SCRIPT_LONG
+        or (
+            arg.startswith("-")
+            and not arg.startswith("--")
+            and bool(_PSQL_NO_SCRIPT_LETTERS & set(_split_short_bundle(arg)[0]))
+        )
+        for arg in args
+    )
+
+
+def _check_wrapped_psql_stdin(
+    *,
+    segments: tuple[CommandSegment, ...],
+    index: int,
+    command: str,
+) -> HookResult | None:
+    """Judge the SQL a wrapped psql visibly reads on stdin as ``-c`` is
+    judged (GH-2010): its here-string or heredoc, and what an ``echo`` or
+    ``printf`` producer prints or a producer's own heredoc holds. A file
+    (``< dump.sql``, ``cat dump.sql |``) stays unread, as #2043 pins
+    restoring a dump into a container as allowed."""
+    segment = segments[index]
+    parts = list(segment.argv)
+    if not any(_is_psql_binary(token) for token in parts):
+        return None
+    if not _psql_reads_stdin(args=_psql_args(parts)):
+        return None
+    texts = list(inline_stdin_texts(segment=segment))
+    for position in stdin_producers(segments=segments, index=index, command=command):
+        producer = segments[position]
+        texts.extend(inline_stdin_texts(segment=producer))
+        texts.extend(_printed_sql(argv=list(producer.argv)))
+    return _wrapped_sql_verdict(statements=texts)
+
+
+def _printed_sql(*, argv: list[str]) -> list[str]:
+    name = Path(argv[0]).name if argv else ""
+    if name not in _TEXT_PRINTERS:
+        return []
+    operands = argv[1:]
+    while name == _ECHO and operands and _ECHO_OPTION_RE.fullmatch(operands[0]):
+        operands = operands[1:]
+    return [" ".join(operands)] if operands else []
+
+
+def _wrapped_sql_verdict(*, statements: list[str]) -> HookResult | None:
+    for sql in statements:
+        result = _validate_sql(sql)
+        if isinstance(result, ErrorResult):
+            return HookResult(
+                message=(f"BLOCKED by db safety hook: {result.error}\n\n{WRAPPED_WRITE_HINT}")
+            )
+    return None
+
+
 def _check_wrapped_psql_writes(*, parts: list[str]) -> HookResult | None:
     """Apply the read-only contract to psql running behind an exempt wrapper."""
     args = _psql_args(parts)
@@ -1085,13 +1167,7 @@ def _check_wrapped_psql_writes(*, parts: list[str]) -> HookResult | None:
     statements, reads_file = _scan_psql_options(args)
     if reads_file:
         return HookResult(message=WRAPPED_SCRIPT_MSG)
-    for sql in statements:
-        result = _validate_sql(sql)
-        if isinstance(result, ErrorResult):
-            return HookResult(
-                message=(f"BLOCKED by db safety hook: {result.error}\n\n{WRAPPED_WRITE_HINT}")
-            )
-    return None
+    return _wrapped_sql_verdict(statements=statements)
 
 
 def _is_db_sh(token: str) -> bool:
@@ -2002,10 +2078,12 @@ def _walk_verdict(*, command: str, word_rule: _WordRule, budget: _WalkBudget) ->
             if _hides_a_program(text=unit.text):
                 return HookResult(message=UNTOKENIZABLE_RUNNER_MSG)
             continue
-        for segment in unit.segments:
+        for index, segment in enumerate(unit.segments):
             parts = list(segment.argv)
             if _is_exempt_psql_wrapper(parts):
-                wrapped = _check_wrapped_psql_writes(parts=parts)
+                wrapped = _check_wrapped_psql_writes(parts=parts) or _check_wrapped_psql_stdin(
+                    segments=unit.segments, index=index, command=unit.text
+                )
                 if wrapped:
                     return wrapped
                 continue
