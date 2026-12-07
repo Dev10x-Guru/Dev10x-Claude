@@ -264,6 +264,18 @@ class TestPrintfProducerForWrappedPsql:
             "echo 'DROP TABLE t' | docker exec -i db psql -L -l",
             "echo 'DROP TABLE t' | docker exec -i db psql --output -l",
             "echo 'DROP TABLE t' | docker exec -i db psql -U -V",
+            "printf '%.0000099s' 'DROP TABLE users;' | docker exec -i c psql",
+            "printf '%.*s' 0000099 'DROP TABLE users;' | docker exec -i c psql",
+            "printf '%.9999999s' 'DROP TABLE users;' | docker exec -i c psql",
+            "printf '%.*s' 99999999 'DROP TABLE users;' | docker exec -i c psql",
+            "printf 'SELECT 1%.0000000099s' '; DROP TABLE users' | docker exec -i c psql",
+            "printf 'SELECT 1%.*s' 0000000099 '; DROP TABLE users' | docker exec -i c psql",
+            "builtin command printf 'DROP TABLE t' | docker exec -i db psql",
+            "builtin exec printf 'DROP TABLE t' | docker exec -i db psql",
+            "command builtin printf 'DROP TABLE t' | docker exec -i db psql",
+            "echo 'DROP TABLE t' | docker exec -i db psql --out -l",
+            "echo 'DROP TABLE t' | docker exec -i db psql --outp -l",
+            "echo 'DROP TABLE t' | docker exec -i db psql --user -V",
         ],
     )
     def test_blocks_writes(self, command: str) -> None:
@@ -275,6 +287,9 @@ class TestPrintfProducerForWrappedPsql:
             "printf '%s' D R O P ' ' T A B L E ' ' t | docker exec -i db psql",
             "printf '%b;' 1 2 3 4 5 6 7 8 'DR\\x4fP TABLE t' | docker exec -i db psql",
             "printf '%s' a b c d e f g h i 'DROP TABLE t' | docker exec -i pg psql",
+            "printf '%(%Y%.0s)T%s' -1 'DROP TABLE x' | docker exec -i c psql",
+            "printf '%(%s)T' -1 | docker exec -i c psql",
+            "builtin command " * 9 + "printf 'SELECT 1' | docker exec -i c psql",
         ],
     )
     def test_refuses_output_past_the_pass_cap(self, command: str) -> None:
@@ -289,6 +304,9 @@ class TestPrintfProducerForWrappedPsql:
             "command printf 'SELECT 1' | docker exec -i db psql",
             "printf 'SELECT 1%' | docker exec -i db psql",
             "printf 'SELECT 1%5' | docker exec -i db psql",
+            "printf '%.8s\\n' 'SELECT 1;DROP TABLE t' | docker exec -i db psql",
+            "printf '%.008s\\n' 'SELECT 1;DROP TABLE t' | docker exec -i db psql",
+            "echo 'DROP TABLE t' | docker exec -i db psql --list",
         ],
     )
     def test_allows_reads(self, command: str) -> None:
