@@ -3135,6 +3135,9 @@ _LAUNCHERS: dict[str, _Launcher] = {
 # option table, so each word that may be the command is tried. Past this
 # many the launcher counts as reading a script, which only over-reads.
 _MAX_LAUNCHED_CANDIDATES = 8
+# Launchers read through one inside another (`uv run uvx python3 -`)
+# before the command counts as reading a script.
+_MAX_LAUNCH_DEPTH = 2
 _END_OF_OPTIONS = "--"
 
 
@@ -3221,18 +3224,37 @@ def interpreter_reads_stdin(*, parts: list[str]) -> bool:
     return bool(program) and bool(_interpreter_decision(program=program))
 
 
-def _interpreter_decision(*, program: list[str]) -> bool | None:
+def _interpreter_decision(*, program: list[str], depth: int = 0) -> bool | None:
     """Whether the interpreter ``program`` runs, behind any launcher,
     reads its script on stdin; ``None`` when it runs no interpreter."""
     starts = _launched_starts(program=program)
     if starts is None:
         return True
     decisions = [
-        _interpreter_reads_stdin(program=program[start:], interpreter=interpreter)
+        decision
         for start in starts
-        if (interpreter := _interpreter_for(word=program[start])) is not None
+        if (decision := _candidate_decision(program=program[start:], start=start, depth=depth))
+        is not None
     ]
     return any(decisions) if decisions else None
+
+
+def _candidate_decision(*, program: list[str], start: int, depth: int) -> bool | None:
+    """A launched command may itself sit behind a wrapper or another
+    launcher (``uv run env python3 -``, ``uv run uvx python3 -``), so it is
+    read again; past :data:`_MAX_LAUNCH_DEPTH` launchers it counts as
+    reading a script."""
+    if start == 0:
+        interpreter = _interpreter_for(word=program[0])
+        if interpreter is None:
+            return None
+        return _interpreter_reads_stdin(program=program, interpreter=interpreter)
+    if depth >= _MAX_LAUNCH_DEPTH:
+        return True
+    inner = strip_command_wrappers(parts=program)
+    if not inner:
+        return None
+    return _interpreter_decision(program=inner, depth=depth + 1)
 
 
 def _interpreter_for(*, word: str) -> _Interpreter | None:
@@ -3246,20 +3268,33 @@ def _launched_starts(*, program: list[str]) -> list[int] | None:
     may be its value or the command, so both ``python3.12`` and
     ``python3`` are tried; a word that follows no option is the command
     for sure and ends the list, so ``uv run pytest -k python`` yields only
-    ``pytest``. A program that is no launcher, or lacks its verb, starts
-    at 0. ``None`` past :data:`_MAX_LAUNCHED_CANDIDATES` candidates.
+    ``pytest``. A verb word may itself be an option's value (``uv
+    --directory run run python3 -``), so the scan starts after each one.
+    A program that is no launcher, or lacks its verb, starts at 0.
+    ``None`` past :data:`_MAX_LAUNCHED_CANDIDATES` candidates or verbs.
     """
     launcher = _LAUNCHERS.get(_program_name(word=program[0]))
     if launcher is None:
         return [0]
-    start = 1
-    if launcher.verbs is not None:
-        verb_at = next(
-            (idx for idx in range(1, len(program)) if program[idx] in launcher.verbs), None
-        )
-        if verb_at is None:
+    if launcher.verbs is None:
+        verbs = [0]
+    else:
+        verbs = [idx for idx in range(1, len(program)) if program[idx] in launcher.verbs]
+        if not verbs:
             return [0]
-        start = verb_at + 1
+    if len(verbs) > _MAX_LAUNCHED_CANDIDATES:
+        return None
+    starts: list[int] = []
+    for verb_at in verbs:
+        found = _command_candidates(program=program, start=verb_at + 1, launcher=launcher)
+        starts.extend(index for index in found if index not in starts)
+        if len(starts) > _MAX_LAUNCHED_CANDIDATES:
+            return None
+    return starts
+
+
+def _command_candidates(*, program: list[str], start: int, launcher: _Launcher) -> list[int]:
+    """The words after ``start`` that may be the launched command."""
     if launcher.until_dashdash and _END_OF_OPTIONS in program[start:]:
         start = program.index(_END_OF_OPTIONS, start)
     starts: list[int] = []
@@ -3270,9 +3305,7 @@ def _launched_starts(*, program: list[str]) -> list[int] | None:
             after_option = word != _END_OF_OPTIONS and "=" not in word
             continue
         starts.append(idx)
-        if len(starts) > _MAX_LAUNCHED_CANDIDATES:
-            return None
-        if not after_option:
+        if not after_option or len(starts) > _MAX_LAUNCHED_CANDIDATES:
             return starts
         after_option = False
     return starts

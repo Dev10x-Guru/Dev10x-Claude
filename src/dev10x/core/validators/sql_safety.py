@@ -1127,13 +1127,22 @@ def _psql_reads_stdin(*, args: list[str]) -> bool:
             name, equals, _ = arg.partition("=")
             if name in _PSQL_NO_SCRIPT_LONG:
                 return False
-            idx += int(not equals and name in _PSQL_LONG_VALUE_OPTIONS)
+            idx += int(not equals and _names_psql_value_option(name=name))
         elif arg.startswith("-") and arg != "-":
             letters, attached = _split_short_bundle(arg)
             if _PSQL_NO_SCRIPT_LETTERS & set(letters):
                 return False
             idx += int(not attached and letters[-1] in _PSQL_VALUE_OPTS)
     return True
+
+
+def _names_psql_value_option(*, name: str) -> bool:
+    """``--out`` and ``--outp`` are ``--output``: getopt_long takes any
+    unambiguous prefix. Any prefix of a value option counts, which can
+    only skip one word too many and so read stdin more often."""
+    return len(name) > len(_END_OF_OPTIONS) and any(
+        option.startswith(name) for option in _PSQL_LONG_VALUE_OPTIONS
+    )
 
 
 def _check_wrapped_psql_stdin(
@@ -1172,6 +1181,8 @@ def _printed_sql(*, argv: list[str]) -> list[str] | None:
     producer is found past wrappers, ``builtin`` and assignments. ``None``
     when printf repeats its format too often to read."""
     words = _printer_words(argv=argv)
+    if words is None:
+        return None
     name = Path(words[0]).name if words else ""
     if name not in _TEXT_PRINTERS:
         return []
@@ -1192,15 +1203,28 @@ def _printed_sql(*, argv: list[str]) -> list[str] | None:
     return [raw, decoded]
 
 
-def _printer_words(*, argv: list[str]) -> list[str]:
-    words = strip_command_wrappers(parts=_without_unskipped_assignments(parts=argv))
-    while words and words[0] == _BUILTIN:
-        words = words[1:]
-    return words
+def _printer_words(*, argv: list[str]) -> list[str] | None:
+    """The producer's argv past wrappers and ``builtin``, stripped in turn
+    until neither changes it: ``builtin command printf``, ``command
+    builtin printf``, ``builtin exec printf``. ``None`` when it still
+    changes after :data:`_MAX_PRINTER_ROUNDS` rounds, so its output
+    is not read."""
+    words = _without_unskipped_assignments(parts=argv)
+    for _ in range(_MAX_PRINTER_ROUNDS):
+        stripped = strip_command_wrappers(parts=words)
+        while stripped and stripped[0] == _BUILTIN:
+            stripped = stripped[1:]
+        if len(stripped) == len(words):
+            return words
+        words = stripped
+    return None
 
 
 _BUILTIN = "builtin"
 _END_OF_OPTIONS = "--"
+# Rounds of stripping wrappers and `builtin` before the producer counts
+# as unreadable.
+_MAX_PRINTER_ROUNDS = 8
 _PRINTF_ESCAPED_ARGUMENT = "b"
 _PRINTF_CHARACTER = "c"
 _PRINTF_STRINGS = frozenset({"s", _PRINTF_ESCAPED_ARGUMENT})
@@ -1210,8 +1234,9 @@ _PRINTF_DIGITS = frozenset("0123456789")
 _PRINTF_STAR = "*"
 _PRINTF_PERCENT = "%"
 _PRINTF_PRECISION = "."
-# Enough digits for any real precision; a longer run is not parsed whole.
+# Enough significant digits for any real precision; more read as no limit.
 _MAX_PRECISION_DIGITS = 6
+_PRINTF_TIME_DIRECTIVE = "%("
 # printf reuses its format while operands remain. Past this many passes
 # the output is not read, and the wrapped psql is refused.
 _MAX_PRINTF_PASSES = 8
@@ -1225,8 +1250,11 @@ def _printf_output(*, operands: list[str], decode: bool) -> str | None:
     """``printf FORMAT ARGS…`` as printed: each directive takes the next
     operand (``*`` takes one more), ``%b`` decodes its escapes, and the
     format repeats while operands remain. ``None`` past
-    :data:`_MAX_PRINTF_PASSES` passes."""
+    :data:`_MAX_PRINTF_PASSES` passes, and for a ``%(fmt)T`` time
+    directive, whose operand use this reader does not model."""
     format_text = _decoded_printf_escapes(text=operands[0]) if decode else operands[0]
+    if _PRINTF_TIME_DIRECTIVE in format_text:
+        return None
     remaining = deque(operands[1:])
     pieces: list[str] = []
     for _ in range(_MAX_PRINTF_PASSES):
@@ -1302,13 +1330,24 @@ def _printf_number(
     size = len(format_text)
     if idx < size and format_text[idx] == _PRINTF_STAR:
         taken = remaining.popleft() if remaining else ""
-        digits = taken[:_MAX_PRECISION_DIGITS]
-        return idx + 1, int(digits) if digits.isascii() and digits.isdigit() else None
+        return idx + 1, _bounded_number(digits=taken)
     begin = idx
     while idx < size and format_text[idx] in _PRINTF_DIGITS:
         idx += 1
-    digits = format_text[begin : begin + min(idx - begin, _MAX_PRECISION_DIGITS)]
-    return idx, int(digits) if digits else None
+    return idx, _bounded_number(digits=format_text[begin:idx])
+
+
+def _bounded_number(*, digits: str) -> int | None:
+    """``digits`` as a number, leading zeros dropped (``0000099`` is 99).
+    ``None`` (no limit) for anything else or past
+    :data:`_MAX_PRECISION_DIGITS` significant digits, so a precision can
+    only cut less of the operand than printf does, never more."""
+    if not (digits.isascii() and digits.isdigit()):
+        return None
+    significant = digits.lstrip("0")
+    if len(significant) > _MAX_PRECISION_DIGITS:
+        return None
+    return int(significant or "0")
 
 
 def _wrapped_sql_verdict(*, statements: list[str]) -> HookResult | None:
