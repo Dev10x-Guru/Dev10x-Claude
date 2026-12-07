@@ -3089,25 +3089,53 @@ STDIN_INTERPRETER_PATTERN = (
     r"(?:python|pypy|perl|ruby|nodejs|node|php|luajit|lua|Rscript|[gmn]?awk|crontab"
     r"|deno|bun|tsx|julia|tclsh|groovy|g?make|sed)[\d.]*"
 )
-# Launchers that run a command from their argv (GH-2010): the verb that
-# starts it, and the positional words before it (`direnv exec DIR cmd`).
-_LAUNCHERS: dict[str, tuple[str | None, int]] = {
-    "uv": ("run", 0),
-    "poetry": ("run", 0),
-    "pipenv": ("run", 0),
-    "pdm": ("run", 0),
-    "hatch": ("run", 0),
-    "rye": ("run", 0),
-    "pipx": ("run", 0),
-    "conda": ("run", 0),
-    "mamba": ("run", 0),
-    "micromamba": ("run", 0),
-    "dotenv": ("run", 0),
-    "direnv": ("exec", 1),
-    "npx": (None, 0),
-    "bunx": (None, 0),
-    "pnpm": ("exec", 0),
+
+
+@dataclass(frozen=True)
+class _Launcher:
+    """A launcher that runs a command from its argv (GH-2010): the verbs
+    that start it (none: the command follows the options), the positional
+    words before it (`direnv exec DIR cmd`), and whether a `--` marks
+    where the command starts (`mise exec node@20 -- node`)."""
+
+    verbs: frozenset[str] | None = None
+    positionals: int = 0
+    until_dashdash: bool = False
+
+
+_RUN = _Launcher(verbs=frozenset({"run"}))
+_EXEC = _Launcher(verbs=frozenset({"exec"}))
+_LAUNCHERS: dict[str, _Launcher] = {
+    "uv": _RUN,
+    "poetry": _RUN,
+    "pipenv": _RUN,
+    "pdm": _RUN,
+    "hatch": _RUN,
+    "rye": _RUN,
+    "pipx": _RUN,
+    "conda": _RUN,
+    "mamba": _RUN,
+    "micromamba": _RUN,
+    "dotenv": _RUN,
+    "volta": _RUN,
+    "direnv": _Launcher(verbs=frozenset({"exec"}), positionals=1),
+    "npx": _Launcher(),
+    "bunx": _Launcher(),
+    "uvx": _Launcher(),
+    "npm": _Launcher(verbs=frozenset({"exec", "x"})),
+    "pnpm": _Launcher(verbs=frozenset({"exec", "dlx"})),
+    "bun": _Launcher(verbs=frozenset({"x"})),
+    "bundle": _EXEC,
+    "pyenv": _EXEC,
+    "asdf": _EXEC,
+    "fnm": _EXEC,
+    "mise": _Launcher(verbs=frozenset({"exec", "x"}), until_dashdash=True),
 }
+# A launcher's option values cannot be told from its command without its
+# option table, so each word that may be the command is tried. Past this
+# many the launcher counts as reading a script, which only over-reads.
+_MAX_LAUNCHED_CANDIDATES = 8
+_END_OF_OPTIONS = "--"
 
 
 def interpreter_base(*, name: str) -> str:
@@ -3196,42 +3224,58 @@ def interpreter_reads_stdin(*, parts: list[str]) -> bool:
 def _interpreter_decision(*, program: list[str]) -> bool | None:
     """Whether the interpreter ``program`` runs, behind any launcher,
     reads its script on stdin; ``None`` when it runs no interpreter."""
-    launched = _launched_program(program=program)
-    interpreter = _interpreter_for(word=launched[0])
-    if interpreter is None:
-        return None
-    return _interpreter_reads_stdin(program=launched, interpreter=interpreter)
+    starts = _launched_starts(program=program)
+    if starts is None:
+        return True
+    decisions = [
+        _interpreter_reads_stdin(program=program[start:], interpreter=interpreter)
+        for start in starts
+        if (interpreter := _interpreter_for(word=program[start])) is not None
+    ]
+    return any(decisions) if decisions else None
 
 
 def _interpreter_for(*, word: str) -> _Interpreter | None:
     return _INTERPRETERS.get(interpreter_base(name=_program_name(word=word)))
 
 
-def _launched_program(*, program: list[str]) -> list[str]:
-    """The interpreter argv a launcher runs: ``uv run --with x python3 -``
-    runs ``python3 -``. Only the launcher's own options and their values
-    are skipped, so ``uv run pytest -k python`` stays ``uv run …``."""
+def _launched_starts(*, program: list[str]) -> list[int] | None:
+    """Where the command a launcher runs may start (GH-2010).
+
+    In ``uv run --python python3.12 python3 -`` the word after an option
+    may be its value or the command, so both ``python3.12`` and
+    ``python3`` are tried; a word that follows no option is the command
+    for sure and ends the list, so ``uv run pytest -k python`` yields only
+    ``pytest``. A program that is no launcher, or lacks its verb, starts
+    at 0. ``None`` past :data:`_MAX_LAUNCHED_CANDIDATES` candidates.
+    """
     launcher = _LAUNCHERS.get(_program_name(word=program[0]))
     if launcher is None:
-        return program
-    verb, positionals = launcher
+        return [0]
     start = 1
-    if verb is not None:
-        if verb not in program[1:]:
-            return program
-        start = program.index(verb, 1) + 1
-    may_be_value = False
-    for idx in range(start + positionals, len(program)):
+    if launcher.verbs is not None:
+        verb_at = next(
+            (idx for idx in range(1, len(program)) if program[idx] in launcher.verbs), None
+        )
+        if verb_at is None:
+            return [0]
+        start = verb_at + 1
+    if launcher.until_dashdash and _END_OF_OPTIONS in program[start:]:
+        start = program.index(_END_OF_OPTIONS, start)
+    starts: list[int] = []
+    after_option = False
+    for idx in range(start + launcher.positionals, len(program)):
         word = program[idx]
-        if _interpreter_for(word=word) is not None:
-            return program[idx:]
-        if word.startswith("-"):
-            may_be_value = word != "--" and "=" not in word
-        elif may_be_value:
-            may_be_value = False
-        else:
-            return program
-    return program
+        if word.startswith("-") and word != "-":
+            after_option = word != _END_OF_OPTIONS and "=" not in word
+            continue
+        starts.append(idx)
+        if len(starts) > _MAX_LAUNCHED_CANDIDATES:
+            return None
+        if not after_option:
+            return starts
+        after_option = False
+    return starts
 
 
 def _interpreter_reads_stdin(*, program: list[str], interpreter: _Interpreter) -> bool:

@@ -1098,21 +1098,42 @@ _TEXT_PRINTERS = frozenset({_ECHO, "printf"})
 _ECHO_OPTION_RE = re.compile(r"-[neE]+")
 
 
+_PSQL_LONG_VALUE_OPTIONS = frozenset(
+    {"--dbname", "--host", "--port", "--username", "--output", "--log-file", "--set"}
+    | {"--variable", "--field-separator", "--record-separator", "--pset", "--table-attr"}
+    | {"--file", "--command"}
+)
+WRAPPED_STDIN_UNREAD_MSG = (
+    "BLOCKED: psql behind docker exec / op run reads SQL that a printf "
+    "producer repeats too often to read at match time, so it is treated as "
+    "a write (GH-2010).\n"
+    f"For read-only queries use {DB_SH_PATH}, or pass the SQL with -c.\n"
+    "If the SQL performs writes, provide it to the user to run manually."
+)
+
+
 def _psql_reads_stdin(*, args: list[str]) -> bool:
     """psql reads SQL from stdin when no ``-c``/``-f`` gives it any and it
-    is not only listing databases or printing its version or help."""
+    is not only listing databases or printing its version or help. An
+    option's value is skipped, so ``-o -V`` writes to a file named ``-V``."""
     statements, reads_file = _scan_psql_options(args)
     if statements or reads_file:
         return False
-    return not any(
-        arg.partition("=")[0] in _PSQL_NO_SCRIPT_LONG
-        or (
-            arg.startswith("-")
-            and not arg.startswith("--")
-            and bool(_PSQL_NO_SCRIPT_LETTERS & set(_split_short_bundle(arg)[0]))
-        )
-        for arg in args
-    )
+    idx = 0
+    while idx < len(args):
+        arg = args[idx]
+        idx += 1
+        if arg.startswith("--"):
+            name, equals, _ = arg.partition("=")
+            if name in _PSQL_NO_SCRIPT_LONG:
+                return False
+            idx += int(not equals and name in _PSQL_LONG_VALUE_OPTIONS)
+        elif arg.startswith("-") and arg != "-":
+            letters, attached = _split_short_bundle(arg)
+            if _PSQL_NO_SCRIPT_LETTERS & set(letters):
+                return False
+            idx += int(not attached and letters[-1] in _PSQL_VALUE_OPTS)
+    return True
 
 
 def _check_wrapped_psql_stdin(
@@ -1136,38 +1157,63 @@ def _check_wrapped_psql_stdin(
     for position in stdin_producers(segments=segments, index=index, command=command):
         producer = segments[position]
         texts.extend(inline_stdin_texts(segment=producer))
-        texts.extend(_printed_sql(argv=list(producer.argv)))
+        printed = _printed_sql(argv=list(producer.argv))
+        if printed is None:
+            return HookResult(message=WRAPPED_STDIN_UNREAD_MSG)
+        texts.extend(printed)
     return _wrapped_sql_verdict(statements=texts)
 
 
-def _printed_sql(*, argv: list[str]) -> list[str]:
+def _printed_sql(*, argv: list[str]) -> list[str] | None:
     """What an ``echo`` or ``printf`` producer prints, read both as written
     and with its escapes decoded and ``printf``'s operands filled in:
     ``printf 'SELECT 1\\x3b DR\\x4fP …'`` and ``printf 'DR%bP' '\\x4f'``
-    hide a second statement only until they are decoded (GH-2010)."""
-    name = Path(argv[0]).name if argv else ""
+    hide a second statement only until they are decoded (GH-2010). The
+    producer is found past wrappers, ``builtin`` and assignments. ``None``
+    when printf repeats its format too often to read."""
+    words = _printer_words(argv=argv)
+    name = Path(words[0]).name if words else ""
     if name not in _TEXT_PRINTERS:
         return []
-    operands = argv[1:]
+    operands = words[1:]
     while name == _ECHO and operands and _ECHO_OPTION_RE.fullmatch(operands[0]):
+        operands = operands[1:]
+    if name != _ECHO and operands[:1] == [_END_OF_OPTIONS]:
         operands = operands[1:]
     if not operands:
         return []
     if name == _ECHO:
         printed = " ".join(operands)
         return [printed, _decoded_printf_escapes(text=printed)]
-    return [
-        _printf_output(operands=operands, decode=False),
-        _printf_output(operands=operands, decode=True),
-    ]
+    raw = _printf_output(operands=operands, decode=False)
+    decoded = _printf_output(operands=operands, decode=True)
+    if raw is None or decoded is None:
+        return None
+    return [raw, decoded]
 
 
-# A printf directive: `%%`, or flags, width, precision and a conversion.
-_PRINTF_DIRECTIVE_RE = re.compile(r"%(?:%|[-+ #0]*\d*(?:\.\d+)?([A-Za-z]))")
+def _printer_words(*, argv: list[str]) -> list[str]:
+    words = strip_command_wrappers(parts=_without_unskipped_assignments(parts=argv))
+    while words and words[0] == _BUILTIN:
+        words = words[1:]
+    return words
+
+
+_BUILTIN = "builtin"
+_END_OF_OPTIONS = "--"
 _PRINTF_ESCAPED_ARGUMENT = "b"
 _PRINTF_CHARACTER = "c"
-# printf reuses its format while operands remain; past this many passes
-# the rest are read as plain words, which only over-reads.
+_PRINTF_STRINGS = frozenset({"s", _PRINTF_ESCAPED_ARGUMENT})
+_PRINTF_FLAGS = frozenset("-+ #0'")
+_PRINTF_LENGTHS = frozenset("hjlLtzqZ")
+_PRINTF_DIGITS = frozenset("0123456789")
+_PRINTF_STAR = "*"
+_PRINTF_PERCENT = "%"
+_PRINTF_PRECISION = "."
+# Enough digits for any real precision; a longer run is not parsed whole.
+_MAX_PRECISION_DIGITS = 6
+# printf reuses its format while operands remain. Past this many passes
+# the output is not read, and the wrapped psql is refused.
 _MAX_PRINTF_PASSES = 8
 
 
@@ -1175,36 +1221,94 @@ def _decoded_printf_escapes(*, text: str) -> str:
     return decoded_escapes(text=_LITERAL_BREAK_RE.sub("\n", text))
 
 
-def _printf_output(*, operands: list[str], decode: bool) -> str:
+def _printf_output(*, operands: list[str], decode: bool) -> str | None:
     """``printf FORMAT ARGS…`` as printed: each directive takes the next
-    operand, ``%b`` decodes its escapes, and the format repeats while
-    operands remain."""
+    operand (``*`` takes one more), ``%b`` decodes its escapes, and the
+    format repeats while operands remain. ``None`` past
+    :data:`_MAX_PRINTF_PASSES` passes."""
     format_text = _decoded_printf_escapes(text=operands[0]) if decode else operands[0]
     remaining = deque(operands[1:])
     pieces: list[str] = []
     for _ in range(_MAX_PRINTF_PASSES):
-        consumed = len(remaining)
-        pieces.append(
-            _PRINTF_DIRECTIVE_RE.sub(
-                lambda match: _printf_directive(match=match, remaining=remaining, decode=decode),
-                format_text,
-            )
+        before = len(remaining)
+        pieces.append(_printf_pass(format_text=format_text, remaining=remaining, decode=decode))
+        if not remaining:
+            return "".join(pieces)
+        if len(remaining) == before:
+            return "".join([*pieces, *(f" {word}" for word in remaining)])
+    return None
+
+
+def _printf_pass(*, format_text: str, remaining: deque[str], decode: bool) -> str:
+    """One pass over the format, each character read once."""
+    pieces: list[str] = []
+    idx = 0
+    size = len(format_text)
+    while idx < size:
+        char = format_text[idx]
+        if char != _PRINTF_PERCENT:
+            pieces.append(char)
+            idx += 1
+            continue
+        idx, printed = _printf_directive(
+            format_text=format_text, start=idx, remaining=remaining, decode=decode
         )
-        if not remaining or len(remaining) == consumed:
-            break
-    return "".join([*pieces, *(f" {word}" for word in remaining)])
+        pieces.append(printed)
+    return "".join(pieces)
 
 
-def _printf_directive(*, match: re.Match[str], remaining: deque[str], decode: bool) -> str:
-    conversion = match.group(1)
-    if conversion is None:
-        return "%"
+def _printf_directive(
+    *,
+    format_text: str,
+    start: int,
+    remaining: deque[str],
+    decode: bool,
+) -> tuple[int, str]:
+    """Read one directive at ``start``: flags, width (``*`` takes an
+    operand), precision, length modifiers and the conversion. Returns
+    where it ends and what it prints; an unfinished one prints as is."""
+    size = len(format_text)
+    idx = start + 1
+    if idx < size and format_text[idx] == _PRINTF_PERCENT:
+        return idx + 1, _PRINTF_PERCENT
+    while idx < size and format_text[idx] in _PRINTF_FLAGS:
+        idx += 1
+    idx, _ = _printf_number(format_text=format_text, idx=idx, remaining=remaining)
+    precision: int | None = None
+    if idx < size and format_text[idx] == _PRINTF_PRECISION:
+        idx, precision = _printf_number(format_text=format_text, idx=idx + 1, remaining=remaining)
+    while idx < size and format_text[idx] in _PRINTF_LENGTHS:
+        idx += 1
+    if idx >= size or not format_text[idx].isalpha():
+        return idx, format_text[start:idx]
+    conversion = format_text[idx]
     value = remaining.popleft() if remaining else ""
     if conversion == _PRINTF_ESCAPED_ARGUMENT and decode:
-        return _decoded_printf_escapes(text=value)
+        value = _decoded_printf_escapes(text=value)
     if conversion == _PRINTF_CHARACTER:
-        return value[:1]
-    return value
+        value = value[:1]
+    if conversion in _PRINTF_STRINGS and precision is not None:
+        value = value[:precision]
+    return idx + 1, value
+
+
+def _printf_number(
+    *,
+    format_text: str,
+    idx: int,
+    remaining: deque[str],
+) -> tuple[int, int | None]:
+    """A width or precision: ``*`` takes the next operand, else digits."""
+    size = len(format_text)
+    if idx < size and format_text[idx] == _PRINTF_STAR:
+        taken = remaining.popleft() if remaining else ""
+        digits = taken[:_MAX_PRECISION_DIGITS]
+        return idx + 1, int(digits) if digits.isascii() and digits.isdigit() else None
+    begin = idx
+    while idx < size and format_text[idx] in _PRINTF_DIGITS:
+        idx += 1
+    digits = format_text[begin : begin + min(idx - begin, _MAX_PRECISION_DIGITS)]
+    return idx, int(digits) if digits else None
 
 
 def _wrapped_sql_verdict(*, statements: list[str]) -> HookResult | None:
