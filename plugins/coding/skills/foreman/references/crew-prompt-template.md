@@ -222,6 +222,15 @@ BOTH MODES:
     path, keeping the rest of the command exactly as written.
   - files → absolute paths under {{worktree_path}} for every
             Read / Write / Edit / Grep call
+  - MCP → pass `cwd="{{worktree_path}}"` on EVERY MCP call, and on
+          every write without exception: create_pr, push_safe,
+          pr_ready, update_pr (GH-2045). The Mode P / Mode C self-test
+          proves nothing about MCP — the server falls back to its own
+          directory, which for a subagent is the DISPATCHER's checkout,
+          so an omitted `cwd` pushes the dispatcher's branch. Each of
+          those four returns a `checkout` object (`cwd`, `branch`):
+          if it does not name {{worktree_path}} and {{branch_name}},
+          the call acted on the wrong checkout — report it and STOP.
   - `git --git-dir=…`, chaining, and the rest are in the FATAL SHAPES
     block above — the `cd X` in the self-test is the ONE exception,
     and only as its own standalone Bash call.
@@ -313,7 +322,8 @@ supervisor-only decision. Do not route around the gate.
   `cp` prompt from the fatal-shapes block. Title `<gitmoji> <TICKET>
   <outcome>`, 72 chars/line, no Claude co-author footer. Scan changed
   files for `# TODO` — instructions; never leave `fixup!` commits.
-- Push via push_safe(args=["-u","origin","{{branch_name}}"]) —
+- Push via push_safe(args=["-u","origin","{{branch_name}}"],
+  cwd="{{worktree_path}}") —
   `pushed: true` (or a legacy empty `{}`) means SUCCESS; only an
   `error` key or `pushed: false` is a failure. Never raw `git push`.
   Then verify locally fully green BEFORE the PR.
@@ -324,7 +334,8 @@ supervisor-only decision. Do not route around the gate.
   ref. An edit is not a commit and a commit is not a push. Say
   "unpushed" or "uncommitted" in as many words when that is the truth: a
   false claim makes the next loop skip a chunk that was never started.
-- Open the PR via create_pr(draft=false) with a JTBD story and
+- Open the PR via create_pr(draft=false, cwd="{{worktree_path}}",
+  head="{{branch_name}}") with a JTBD story and
   full-URL `Fixes:` lines ONLY for fully delivered issues, then
   VERIFY with pr_get that `isDraft` is false; if it is still draft,
   call pr_ready. Bots skip drafts, so an unnoticed draft means no CI
@@ -342,7 +353,8 @@ supervisor-only decision. Do not route around the gate.
 - If origin/{{base_branch}} moves:
   `git -C {{worktree_path}} fetch origin`, then
   `git -C {{worktree_path}} rebase origin/{{base_branch}}`, re-verify, then
-  push_safe(args=["--force-with-lease","origin","{{branch_name}}"]).
+  push_safe(args=["--force-with-lease","origin","{{branch_name}}"],
+  cwd="{{worktree_path}}").
 - POST-CONDITION RE-VERIFICATION: after ANY force-push, re-check
   `isDraft` via pr_get and re-run pr_ready if needed. Never assume a
   prior state-changing call's effect survived a later git operation.

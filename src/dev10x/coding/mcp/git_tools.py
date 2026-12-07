@@ -32,7 +32,10 @@ async def push_safe(
         cwd: Effective working directory (GH-979).
 
     Returns:
-        Dictionary with keys: success (bool), branch, remote, blocked_reason (if blocked)
+        Dictionary with keys: success (bool), branch, remote, blocked_reason (if blocked),
+        and on success checkout (cwd, branch, commits_ahead) naming the
+        checkout the call resolved. A zero-ahead push is reported, not
+        refused (GH-2045).
 
     Success semantics (GH-152):
         An empty dict `{}` IS a successful push — the underlying

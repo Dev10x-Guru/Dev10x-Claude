@@ -485,7 +485,9 @@ async def pr_ready(
         undo: Convert back to draft instead of marking ready.
 
     Returns:
-        Dictionary with keys: pr_number, url, repo, draft.
+        Dictionary with keys: pr_number, url, repo, draft, and
+        checkout (cwd, branch) naming the checkout the call resolved
+        (GH-2045).
     """
     return await gh.pr_ready(pr_number=pr_number, repo=repo, undo=undo)
 
@@ -721,7 +723,10 @@ async def create_pr(
         ctx: FastMCP context injected automatically — do not pass (GH-342).
 
     Returns:
-        Dictionary with keys: pr_number (int), url (str)
+        Dictionary with keys: pr_number (int), url (str), and checkout
+        (cwd, branch, commits_ahead) naming the checkout the call
+        resolved. A head with zero commits ahead of the base is refused
+        before anything is pushed (GH-2045).
     """
     from dev10x.core.subprocess_utils import use_cwd
 
@@ -793,7 +798,8 @@ async def update_pr(
     `cwd` selects the effective working directory (GH-979).
 
     Returns:
-        Dictionary with keys: pr_number (int), url (str)
+        Dictionary with keys: pr_number (int), url (str), and checkout
+        (cwd, branch) naming the checkout the call resolved (GH-2045).
     """
     return await gh.update_pr(
         pr_number=pr_number,
