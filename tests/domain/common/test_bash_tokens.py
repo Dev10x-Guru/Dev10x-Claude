@@ -997,6 +997,25 @@ class TestNestedCommands:
 
         assert NestedCommand(command=typed) in nested
 
+    @pytest.mark.parametrize(
+        ("prefix", "unknown"),
+        [
+            ("env -C /tmp -i", True),
+            ("env --ignore-environment", True),
+            ("env FOO=1", False),
+            ("env --chdir /tmp", False),
+            ("env -u FOO", False),
+            ("env -- FOO=1", False),
+        ],
+    )
+    def test_env_options_that_clear_the_environment(self, prefix: str, unknown: bool) -> None:
+        command = f"{prefix} tmux send-keys ps \\; send-keys ql"
+        segments = [segment.argv for segment in command_segments(command=command)]
+
+        streams = typed_stream(segments=segments)
+
+        assert any(stream.opaque for stream in streams) is unknown
+
     @pytest.mark.parametrize("count", [8, 64, 512])
     def test_carried_commands_stay_linear(self, count: int) -> None:
         """Each carrier argument is read once, so the readings cost O(words)."""

@@ -2521,12 +2521,10 @@ def _env_clears(*, stage: list[str]) -> bool:
     while position < len(stage):
         token = stage[position]
         position += 1
-        if token == "-":
-            return True
         if "=" in token and not token.startswith("-"):
             continue
         if not token.startswith("-") or token == "--":
-            return False
+            break
         if token.startswith("--"):
             if _ENV_CLEARING_LONG_OPTION.startswith(token):
                 return True
