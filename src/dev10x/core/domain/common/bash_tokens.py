@@ -2946,6 +2946,87 @@ _XARGS_DEFAULT_REPLACE = "{}"
 # record where the group opened.
 _GROUP_BEFORE_PIPE_RE = re.compile(r"(?:[)}]|\b(?:done|fi|esac))\s*\|")
 _OUTPUT_SUBSTITUTION = ">("
+
+
+@dataclass(frozen=True)
+class _Interpreter:
+    """Where one interpreter takes its script from (GH-2010).
+
+    ``elsewhere`` options carry the script in the argv (``python3 -c``,
+    ``perl -e``) or make the program not run one (``crontab -l``).
+    ``value_options`` take the next word unless their value is attached;
+    ``attached_letters`` take the rest of their word only. A
+    ``script_options`` value names the script file (``awk -f -``). With
+    no option deciding it, the first operand is the script when
+    ``operand_is_script`` holds, and with no operand at all the script
+    comes from stdin when ``reads_bare`` holds.
+    """
+
+    elsewhere: frozenset[str] = frozenset()
+    value_options: frozenset[str] = frozenset()
+    attached_letters: frozenset[str] = frozenset()
+    script_options: frozenset[str] = frozenset()
+    reads_bare: bool = True
+    operand_is_script: bool = True
+
+
+_PYTHON = _Interpreter(
+    elsewhere=frozenset({"-c", "-m"}),
+    value_options=frozenset({"-W", "-X", "--check-hash-based-pycs"}),
+)
+_NODE = _Interpreter(
+    elsewhere=frozenset({"-e", "-p", "-c", "--eval", "--print", "--check"}),
+    value_options=frozenset(
+        {"-r", "--require", "--import", "--loader", "--experimental-loader", "--input-type"}
+        | {"-C", "--conditions", "--title", "--inspect-port"}
+    ),
+)
+_LUA = _Interpreter(elsewhere=frozenset({"-e"}), value_options=frozenset({"-l"}))
+_AWK = _Interpreter(
+    value_options=frozenset({"-v", "-F", "--assign", "--field-separator"}),
+    script_options=frozenset({"-f", "--file", "-E", "--exec", "-i", "--include"}),
+    reads_bare=False,
+    operand_is_script=False,
+)
+_INTERPRETERS = {
+    "python": _PYTHON,
+    "pypy": _PYTHON,
+    "perl": _Interpreter(
+        elsewhere=frozenset({"-e", "-E"}),
+        value_options=frozenset({"-I"}),
+        attached_letters=frozenset("MmlCdDixF0"),
+    ),
+    "ruby": _Interpreter(
+        elsewhere=frozenset({"-e"}),
+        value_options=frozenset({"-I", "-r", "-C", "-E"}),
+        attached_letters=frozenset("xFKTW0"),
+    ),
+    "node": _NODE,
+    "nodejs": _NODE,
+    "php": _Interpreter(
+        elsewhere=frozenset({"-r", "-R", "-B", "-E", "-F", "-l", "-s", "-w", "-i", "-v", "-m"}),
+        value_options=frozenset({"-c", "-d", "-z", "-t", "-S"}),
+        script_options=frozenset({"-f", "--file"}),
+    ),
+    "lua": _LUA,
+    "luajit": _LUA,
+    "Rscript": _Interpreter(elsewhere=frozenset({"-e"}), reads_bare=False),
+    "awk": _AWK,
+    "gawk": _AWK,
+    "mawk": _AWK,
+    "nawk": _AWK,
+    # `crontab -` installs stdin as a crontab whose lines run later.
+    "crontab": _Interpreter(
+        elsewhere=frozenset({"-l", "-r", "-e", "-T", "-V", "-c"}),
+        value_options=frozenset({"-u", "-n"}),
+    ),
+}
+# `python3.12`, `lua5.4`, `php8.2`: a version suffix keeps the interpreter.
+_INTERPRETER_VERSION_RE = re.compile(r"[\d.]+$")
+# A probe fragment for the interpreters above, version suffixes included.
+STDIN_INTERPRETER_PATTERN = (
+    r"(?:python|pypy|perl|ruby|nodejs|node|php|luajit|lua|Rscript|[gmn]?awk|crontab)[\d.]*"
+)
 STDIN_READER_NAMES = (
     _SHELLS
     | _SCRIPT_SOURCERS
@@ -2990,6 +3071,9 @@ def reads_stdin_script(*, parts: list[str], budget: ExpansionBudget | None = Non
     name = _program_name(word=program[0])
     if name in _STDIN_SCRIPT_PROGRAMS:
         return True
+    interpreter = _INTERPRETERS.get(_INTERPRETER_VERSION_RE.sub("", name))
+    if interpreter is not None:
+        return _interpreter_reads_stdin(program=program, interpreter=interpreter)
     if budget is None:
         budget = ExpansionBudget()
     if name == _SSHPASS:
@@ -3002,6 +3086,88 @@ def reads_stdin_script(*, parts: list[str], budget: ExpansionBudget | None = Non
     if nested is None:
         return False
     return any(_command_reads_stdin(command=command, budget=budget) for command in nested)
+
+
+def interpreter_reads_stdin(*, parts: list[str]) -> bool:
+    """True when ``parts`` runs an interpreter, not a shell, whose script
+    arrives on stdin (GH-2010): ``python3 -``, ``perl``, ``awk -f -``,
+    ``crontab -``. That script is not shell text, so a caller judges it by
+    its letters."""
+    program, _ = _wrapper_walk(parts=parts)
+    if not program:
+        return False
+    name = _INTERPRETER_VERSION_RE.sub("", _program_name(word=program[0]))
+    interpreter = _INTERPRETERS.get(name)
+    return interpreter is not None and _interpreter_reads_stdin(
+        program=program, interpreter=interpreter
+    )
+
+
+def _interpreter_reads_stdin(*, program: list[str], interpreter: _Interpreter) -> bool:
+    """``python3 -``, ``perl``, ``awk -f -`` or ``crontab -``: the script
+    comes from stdin, not from an option or a file operand (GH-2010)."""
+    idx = 1
+    names_a_script = False
+    while idx < len(program):
+        word = program[idx]
+        if word == "--":
+            idx += 1
+            break
+        if not word.startswith("-") or word == "-":
+            break
+        option = _interpreter_option(
+            word=word, following=program[idx + 1 : idx + 2], interpreter=interpreter
+        )
+        if option.name in interpreter.elsewhere:
+            return False
+        if option.name in interpreter.script_options:
+            if option.value in _STDIN_PATHS:
+                return True
+            names_a_script = True
+        idx += option.width
+    if names_a_script or (idx < len(program) and not interpreter.operand_is_script):
+        return False
+    if idx >= len(program):
+        return interpreter.reads_bare
+    return program[idx] in _STDIN_PATHS
+
+
+@dataclass(frozen=True)
+class _InterpreterOption:
+    """The option in one word that decides the walk (``-c`` in ``-Bc``),
+    its value, and how many words it spans."""
+
+    name: str
+    value: str
+    width: int
+
+
+def _interpreter_option(
+    *,
+    word: str,
+    following: list[str],
+    interpreter: _Interpreter,
+) -> _InterpreterOption:
+    """Read a long option, or a short bundle letter by letter up to the
+    first letter that carries the script or takes a value; that letter's
+    value is the rest of the word, or the next word when none is left."""
+    takes_value = interpreter.value_options | interpreter.script_options
+    if word.startswith("--"):
+        name, equals, value = word.partition("=")
+        if equals or name not in takes_value:
+            return _InterpreterOption(name=name, value=value, width=1)
+        return _InterpreterOption(name=name, value="".join(following), width=2)
+    letters = word[1:]
+    for position, letter in enumerate(letters):
+        name = f"-{letter}"
+        rest = letters[position + 1 :]
+        if name in interpreter.elsewhere or letter in interpreter.attached_letters:
+            return _InterpreterOption(name=name, value=rest, width=1)
+        if name in takes_value:
+            if rest:
+                return _InterpreterOption(name=name, value=rest, width=1)
+            return _InterpreterOption(name=name, value="".join(following), width=2)
+    return _InterpreterOption(name=word, value="", width=1)
 
 
 def _container_verb(*, name: str, program: list[str]) -> int | None:

@@ -8,6 +8,7 @@ from dev10x.core.domain.common.bash_tokens import (
     CommandTooComplexError,
     command_segments,
     inline_stdin_texts,
+    interpreter_reads_stdin,
     reads_stdin_script,
     stdin_producer_range,
     stdin_producers,
@@ -57,6 +58,95 @@ class TestReadsStdinScript:
     @pytest.mark.parametrize(
         "parts",
         [
+            ["python3"],
+            ["python3", "-"],
+            ["python3", "-u", "-"],
+            ["python3", "-W", "ignore", "-"],
+            ["python3", "-Wignore"],
+            ["python3", "-X", "dev"],
+            ["python3", "--check-hash-based-pycs", "always", "-"],
+            ["python3", "--", "-"],
+            ["/usr/bin/python3.12", "-"],
+            ["python", "/dev/stdin"],
+            ["pypy3"],
+            ["perl"],
+            ["perl", "-"],
+            ["perl", "-w", "-"],
+            ["perl", "-MPOSIX", "-"],
+            ["perl", "-I", "lib"],
+            ["ruby", "-"],
+            ["ruby", "-r", "json"],
+            ["ruby", "-x"],
+            ["node"],
+            ["nodejs", "-"],
+            ["node", "--require", "dotenv/config"],
+            ["node", "--input-type=module"],
+            ["php"],
+            ["php", "-d", "x=1"],
+            ["php", "-f", "/dev/stdin"],
+            ["lua", "-"],
+            ["lua5.4"],
+            ["luajit", "-l", "jit"],
+            ["Rscript", "-"],
+            ["awk", "-f", "-"],
+            ["awk", "-f", "-", "data.txt"],
+            ["gawk", "-f/dev/stdin"],
+            ["mawk", "-v", "x=1", "-f", "-"],
+            ["awk", "--file=-"],
+            ["crontab", "-"],
+            ["crontab"],
+            ["crontab", "-u", "app", "-"],
+            ["sudo", "-u", "app", "python3"],
+            ["env", "FOO=1", "perl", "-"],
+        ],
+    )
+    def test_true_for_an_interpreter_reading_its_script(self, parts: list[str]) -> None:
+        assert reads_stdin_script(parts=parts) is True
+
+    @pytest.mark.parametrize(
+        "parts",
+        [
+            ["python3", "-c", "print(1)"],
+            ["python3", "-cprint(1)"],
+            ["python3", "-Bc", "print(1)"],
+            ["python3", "-m", "json.tool"],
+            ["python3", "script.py"],
+            ["python3", "-u", "script.py", "-"],
+            ["perl", "-ne", "print"],
+            ["perl", "-e", "print 1"],
+            ["perl", "-I", "lib", "script.pl"],
+            ["ruby", "-e", "puts 1"],
+            ["ruby", "app.rb"],
+            ["node", "-e", "1"],
+            ["node", "-pe", "1"],
+            ["node", "--eval=1"],
+            ["node", "--print", "1"],
+            ["node", "script.js"],
+            ["php", "-r", "echo 1;"],
+            ["php", "-f", "index.php"],
+            ["php", "index.php"],
+            ["lua", "-e", "print(1)"],
+            ["lua", "script.lua"],
+            ["Rscript"],
+            ["Rscript", "-e", "1"],
+            ["Rscript", "--vanilla", "script.R"],
+            ["awk", "{print}"],
+            ["awk", "-f", "prog.awk", "-"],
+            ["awk", "-F", "-", "{print}"],
+            ["gawk", "--file", "prog.awk"],
+            ["crontab", "-l"],
+            ["crontab", "-r"],
+            ["crontab", "-e"],
+            ["crontab", "-u", "app", "-l"],
+            ["crontab", "jobs.txt"],
+        ],
+    )
+    def test_false_for_an_interpreter_with_its_script_elsewhere(self, parts: list[str]) -> None:
+        assert reads_stdin_script(parts=parts) is False
+
+    @pytest.mark.parametrize(
+        "parts",
+        [
             ["less"],
             ["env"],
             ["ssh", "h", "cat"],
@@ -86,6 +176,26 @@ class TestReadsStdinScript:
 
         with pytest.raises(CommandTooComplexError):
             reads_stdin_script(parts=parts)
+
+
+class TestInterpreterReadsStdin:
+    @pytest.mark.parametrize(
+        ("parts", "expected"),
+        [
+            (["python3", "-"], True),
+            (["sudo", "perl"], True),
+            (["crontab", "-"], True),
+            (["python3", "-c", "print(1)"], False),
+            (["bash"], False),
+            (["ssh", "h"], False),
+            (["sudo"], False),
+            ([], False),
+        ],
+    )
+    def test_true_only_for_an_interpreter_script_on_stdin(
+        self, parts: list[str], expected: bool
+    ) -> None:
+        assert interpreter_reads_stdin(parts=parts) is expected
 
 
 class TestXargsCommand:
