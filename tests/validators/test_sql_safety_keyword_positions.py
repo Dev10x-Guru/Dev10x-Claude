@@ -300,6 +300,59 @@ class TestReviewRound1:
         assert _blocks(command=command) is True
 
 
+class TestBackslashParity:
+    """GH-2010: only a quote after an odd run of backslashes is escaped,
+    and inside single quotes a backslash is literal."""
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "FOO=a\\\\'b c' psql -c x # it's" + _UNCLOSED_DOUBLE,
+            "FOO=a\\\\'b c' psql -c x" + _UNCLOSED_DOUBLE,
+            "if x; then FOO=a\\\\'b c' dropdb prod; fi" + _UNCLOSED_DOUBLE,
+            'FOO="a\\\\" psql -c x' + _UNCLOSED_SINGLE,
+            'watch FOO="a\\\\" dropdb prod' + _UNCLOSED_SINGLE,
+            'FOO="a\'b" psql -c x' + _UNCLOSED_DOUBLE,
+            "FOO='a\"b' dropdb prod" + _UNCLOSED_DOUBLE,
+            "FOO=a\\\\\\'b psql -c x" + _UNCLOSED_DOUBLE,
+            "FOO=$'it\\'s' psql -c x" + _UNCLOSED_DOUBLE,
+            "FOO=$'a b\\' c' psql -c x" + _UNCLOSED_DOUBLE,
+            "FOO=x'a b'\"c d\" bq rm ds.t" + _UNCLOSED_DOUBLE,
+        ],
+    )
+    def test_finds_the_program_after_the_value(self, command: str) -> None:
+        assert _blocks(command=command) is True
+
+    @pytest.mark.parametrize(
+        ("text", "end"),
+        [
+            ("FOO=a\\\\'b c' psql", 17),
+            ('FOO="a\\\\" psql', 14),
+            ('FOO="a\'b" psql', 14),
+            ("FOO=a\\\\\\'b psql", 15),
+            ("FOO=$'it\\'s' psql", 17),
+            ("FOO=$'a b\\' c' psql", 19),
+            ("FOO='a\\' psql", 13),
+            ('FOO="a b\\" c" psql', 18),
+            ("FOO=a\\\\ psql", 12),
+        ],
+    )
+    def test_reports_where_the_call_ends(self, text: str, end: int) -> None:
+        assert [call.end for call in fallback_calls(text=text, names=_PSQL)] == [end]
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "FOO=x'a\" psql' y",
+            'FOO="a\\" psql" x',
+            "FOO=$'a\\' psql' x",
+            "FOO=a\\ psql x",
+        ],
+    )
+    def test_a_value_still_open_is_not_a_program(self, text: str) -> None:
+        assert fallback_calls(text=text, names=_PSQL) == []
+
+
 class TestFriction:
     @pytest.mark.parametrize(
         "command",

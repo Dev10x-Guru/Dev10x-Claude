@@ -1738,6 +1738,11 @@ def _pg_write_binaries_in(*, unit: str, budget: _WalkBudget) -> Iterator[str]:
                 yield binary
             # `GIT_PAGER='dropdb prod' git -p log` runs the assigned value.
             pending.extend((value, depth + 1) for value in _assigned_programs(parts=parts))
+            # `git rebase --exe 'dropdb prod'` runs the option's value (GH-2010).
+            pending.extend(
+                (command, depth + 1)
+                for command in git_exec_commands(parts=strip_command_wrappers(parts=parts))
+            )
 
 
 # psql and every Postgres binary that may write, judged when a program
