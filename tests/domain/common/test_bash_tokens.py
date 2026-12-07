@@ -967,6 +967,36 @@ class TestNestedCommands:
 
         assert expected in [candidate.command for candidate in nested]
 
+    @pytest.mark.parametrize(
+        ("command", "expected"),
+        [
+            ("tmux 'send-keys ps ; send-keys ql'", "tmux send-keys ps \\; send-keys ql"),
+            ("tmux 'send-keys ps\\; send-keys ql'", "tmux send-keys ps \\; send-keys ql"),
+            (
+                "tmux if-shell true 'send-keys ps ; send-keys ql'",
+                "tmux send-keys ps \\; send-keys ql",
+            ),
+            ("tmux 'send-keys \"a ; b\"'", "tmux send-keys 'a ; b'"),
+        ],
+    )
+    def test_tmux_command_string_splits_on_its_separator(
+        self, command: str, expected: str
+    ) -> None:
+        nested = nested_commands(parts=split_tokens(command=command))
+
+        assert expected in [candidate.command for candidate in nested]
+
+    @pytest.mark.parametrize(
+        ("flag", "typed"),
+        [("-tdevel", "psql"), ("-tl", "psql"), ("-lt devel", "psZBSpaceql")],
+    )
+    def test_attached_option_value_sets_no_send_flag(self, flag: str, typed: str) -> None:
+        nested = nested_commands(
+            parts=split_tokens(command=f"tmux send-keys {flag} ps Z BSpace ql")
+        )
+
+        assert NestedCommand(command=typed) in nested
+
     @pytest.mark.parametrize("count", [8, 64, 512])
     def test_carried_commands_stay_linear(self, count: int) -> None:
         """Each carrier argument is read once, so the readings cost O(words)."""
@@ -987,6 +1017,13 @@ class TestNestedCommands:
             "tmux send-keys -t $P ps; tmux send-keys -t $P ql",
             "tmux send-keys ps; tmux if-shell true 'display hi'; tmux send-keys ql",
             "tmux send-keys ps; tmux 'display hi'; tmux send-keys ql",
+            "tmux send-keys ps; env -0i tmux send-keys x; tmux send-keys ql",
+            "tmux send-keys ps; env -iu X tmux send-keys x; tmux send-keys ql",
+            "tmux send-keys ps; env --ignore-env tmux send-keys x; tmux send-keys ql",
+            "tmux send-keys ps; firejail tmux send-keys x; tmux send-keys ql",
+            "tmux send-keys ps; systemd-run -ETMUX=/x tmux send-keys x; tmux send-keys ql",
+            'tmux send-keys ps; env "$n=/x" tmux send-keys x; tmux send-keys ql',
+            'tmux send-keys ps; export "$n"=/x; tmux send-keys ql',
         ],
     )
     def test_unknown_targets_add_the_letter_line(self, command: str) -> None:

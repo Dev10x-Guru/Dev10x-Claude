@@ -1838,14 +1838,28 @@ _TMUX_CARRIERS = frozenset(
 )
 # What a terminal multiplexer reads from the environment to pick its
 # server, session or pane; setting or unsetting it retargets the keys.
-_TERMINAL_ENV_RE = re.compile(r"^(?:-u|--unset=?)?(?:TMUX\w*|STY|SCREENDIR)(?:\+?=|$)")
-# Wrappers that start the program with a reset environment.
-_ENV_RESETTING_WRAPPERS = frozenset({"sudo", "doas", "su", "runuser", "pkexec", "sg", "chroot"})
-_ENV_CLEARING_OPTIONS = frozenset({"-", "-i", "--ignore-environment"})
+_TERMINAL_ENV_RE = re.compile(
+    r"^(?:-[uEe]|--unset=?|--setenv=|--env=)?(?:TMUX\w*|STY|SCREENDIR)(?:\+?=|$)"
+)
+# Wrappers that start the program with a reset environment, or in another
+# namespace, machine or sandbox where another server answers.
+_ENV_RESETTING_WRAPPERS = frozenset(
+    {"sudo", "doas", "su", "runuser", "pkexec", "sg", "chroot"}
+    | {"nsenter", "systemd-run", "firejail"}
+)
+_ENV_CLEARING_LONG_OPTION = "--ignore-environment"
+_ENV_CLEARING_LETTER = "i"
+_ENV_VALUE_OPTIONS = (
+    _COMMAND_WRAPPERS["env"].value_options | _COMMAND_WRAPPERS["env"].split_options
+)
+# An assignment whose name is computed may set any variable (GH-2010).
+_COMPUTED_NAME_RE = re.compile(r"^[^=]*[$`][^=]*=")
+_EXPORTING_BUILTINS = frozenset({"export", "declare", "typeset", "local", "readonly"})
 # Units are visited in stack order, not text order, so up to this many
 # typing units are replayed in every order (4! = 24 lines at most).
 _MAX_REORDERED_UNITS = 4
 _TMUX_SEPARATOR = ";"
+_ESCAPED_TMUX_SEPARATOR = f"\\{_TMUX_SEPARATOR}"
 _LINE_END_KEYS = frozenset(
     {"Enter", "C-m", "C-M", "C-j", "C-J", "KPEnter", "^M", "^J", "\n", "\r"}
 )
@@ -2131,10 +2145,22 @@ def tmux_command_name(*, token: str) -> str:
 
 
 def _tmux_send_flags(*, chunk: list[str], subcommand: int) -> tuple[int, str]:
-    """Where a ``send-keys`` chunk's key words start, and its flag letters."""
+    """Where a ``send-keys`` chunk's key words start, and its flag letters.
+
+    A bundle's letters end at its first value letter: the ``l`` in
+    ``-tdevel`` names the target and does not turn on literal mode.
+    """
     idx = _skip_options(parts=chunk, idx=subcommand + 1, value_options=_TMUX_SEND_VALUE_OPTIONS)
-    flags = "".join(token[1:] for token in chunk[subcommand + 1 : idx] if token.startswith("-"))
-    return idx, flags
+    letters: list[str] = []
+    position = subcommand + 1
+    while position < idx:
+        token = chunk[position]
+        position += 1
+        value_at = _bundle_value_index(token=token, value_options=_TMUX_SEND_VALUE_OPTIONS)
+        letters.append(token[1:value_at])
+        if value_at == len(token) - 1:
+            position += 1
+    return idx, "".join(letters)
 
 
 def _tmux_chunk_keys(*, chunk: list[str], subcommand: int) -> tuple[list[str], list[str]] | None:
@@ -2263,7 +2289,7 @@ def _tmux_carried_commands(*, chunk: list[str], idx: int) -> list[NestedCommand]
     token = chunk[idx]
     if any(blank in token for blank in " \t\n"):
         rest = shlex.join(chunk[idx + 1 :])
-        return [NestedCommand(command=f"tmux {token} {rest}".rstrip())]
+        return [NestedCommand(command=f"tmux {_tmux_script(text=token)} {rest}".rstrip())]
     name = tmux_command_name(token=token)
     if name not in _TMUX_CARRIERS:
         return []
@@ -2285,8 +2311,19 @@ def _carried_command(*, text: str) -> NestedCommand:
     words = split_tokens(command=text)
     name = tmux_command_name(token=words[0]) if words else ""
     if name in _TMUX_COMMAND_NAMES or name in _TMUX_FOCUS_COMMANDS:
-        return NestedCommand(command=f"tmux {text}")
+        return NestedCommand(command=f"tmux {_tmux_script(text=text)}")
     return NestedCommand(command=text)
+
+
+def _tmux_script(*, text: str) -> str:
+    """``text``, a tmux command string, as shell words for one tmux call.
+
+    tmux splits a string on an unquoted ``;`` or ``\\;``, so ``send-keys ps ;
+    send-keys ql`` is two commands. Each is rejoined with an escaped ``;``,
+    which the shell reading hands to tmux as its separator (GH-2010).
+    """
+    chunks = _tmux_chunks(parts=["tmux", *split_tokens(command=text)])
+    return f" {_ESCAPED_TMUX_SEPARATOR} ".join(shlex.join(chunk) for chunk in chunks if chunk)
 
 
 def _legacy_tmux_command(*, parts: list[str]) -> str:
@@ -2454,20 +2491,52 @@ def _retargets_terminal(*, parts: list[str], stages: list[list[str]]) -> bool:
 
     ``TMUX_PANE=%3 tmux …``, ``export TMUX=…``, ``unset STY`` and ``env -u
     TMUX`` change it through the environment; ``env -i`` and ``sudo``
-    start the multiplexer with a reset one.
+    start the multiplexer with a reset one. ``env "$n=/x"`` and ``export
+    "$n"=/x`` may set any of them.
     """
     if any(_TERMINAL_ENV_RE.match(token) for token in parts):
         return True
-    if _stage_name(stage=stages[-1]) not in ("tmux", "screen"):
+    program = stages[-1]
+    named = (
+        program[1:]
+        if _stage_name(stage=program) in _EXPORTING_BUILTINS
+        else parts[: len(parts) - len(program) + 1]
+    )
+    if any(_COMPUTED_NAME_RE.match(word) for word in named):
+        return True
+    if _stage_name(stage=program) not in ("tmux", "screen"):
         return False
     wrappers = [_stage_name(stage=stage) for stage in stages[:-1]]
     clears = any(
-        token in _ENV_CLEARING_OPTIONS
-        for stage in stages[:-1]
-        if _stage_name(stage=stage) == "env"
-        for token in stage[1:]
+        _env_clears(stage=stage) for stage in stages[:-1] if _stage_name(stage=stage) == "env"
     )
     return clears or any(name in _ENV_RESETTING_WRAPPERS for name in wrappers)
+
+
+def _env_clears(*, stage: list[str]) -> bool:
+    """Whether ``env``'s options empty the environment: ``-``, ``-i``, a
+    bundle such as ``-0i`` or ``-iu X``, or ``--ignore-environment`` cut to
+    any prefix."""
+    position = 1
+    while position < len(stage):
+        token = stage[position]
+        position += 1
+        if token == "-":
+            return True
+        if "=" in token and not token.startswith("-"):
+            continue
+        if not token.startswith("-") or token == "--":
+            return False
+        if token.startswith("--"):
+            if _ENV_CLEARING_LONG_OPTION.startswith(token):
+                return True
+            position += token in _ENV_VALUE_OPTIONS
+            continue
+        value_at = _bundle_value_index(token=token, value_options=_ENV_VALUE_OPTIONS)
+        if _ENV_CLEARING_LETTER in token[1:value_at]:
+            return True
+        position += value_at == len(token) - 1
+    return False
 
 
 def _is_editing_key(*, key: str) -> bool:

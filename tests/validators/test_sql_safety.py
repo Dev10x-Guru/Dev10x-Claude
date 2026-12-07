@@ -1463,6 +1463,83 @@ class TestKeystrokeStreams:
         assert result is not None
 
     @pytest.mark.parametrize(
+        "command",
+        [
+            "tmux send-keys -tdevel ps Z BSpace ql Enter",
+            "tmux send-keys -tlocal ps Z BSpace ql Enter",
+            "tmux send-keys -RtHK ps Z BSpace ql Enter",
+        ],
+    )
+    def test_attached_target_value_sets_no_send_flag(
+        self, validator: SqlSafetyValidator, command: str
+    ) -> None:
+        """An `l` in `-tdevel` is the target's name, not literal mode."""
+        result = validator.validate(inp=_make_input(command=command))
+
+        assert result is not None
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "tmux 'send-keys ps ; send-keys ql Enter'",
+            "tmux 'send-keys ps \\; send-keys ql Enter'",
+            "tmux 'send-keys ps; send-keys ql Enter'",
+            "tmux if-shell true 'send-keys ps ; send-keys ql Enter'",
+            "tmux confirm-before 'send-keys ps ; send-keys ql Enter'",
+            "tmux command-prompt 'send-keys ps ; send-keys ql Enter'",
+            "tmux set-hook -g pane-focus-in 'send-keys ps ; send-keys ql Enter'",
+        ],
+    )
+    def test_tmux_command_string_with_inner_separator_is_split(
+        self, validator: SqlSafetyValidator, command: str
+    ) -> None:
+        result = validator.validate(inp=_make_input(command=command))
+
+        assert result is not None
+
+    @pytest.mark.parametrize(
+        "prefix",
+        [
+            "env -0i",
+            "env -iu X",
+            "env --ignore-env",
+            "nsenter -t 1 -m",
+            "systemd-run -M box",
+            "systemd-run --user",
+            "firejail",
+            "systemd-run --setenv=TMUX_TMPDIR=/x",
+            "systemd-run -ETMUX=/x,0,0",
+            "strace --env=TMUX_TMPDIR=/x",
+        ],
+    )
+    def test_more_environment_retargets_fail_closed(
+        self, validator: SqlSafetyValidator, prefix: str
+    ) -> None:
+        command = f"tmux send-keys ps; {prefix} tmux send-keys C-u; tmux send-keys ql Enter"
+
+        result = validator.validate(inp=_make_input(command=command))
+
+        assert result is not None
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            'n=TMUX_TMPDIR; tmux send-keys ps; env "$n=/x" tmux send-keys C-u; '
+            "tmux send-keys ql Enter",
+            'n=TMUX_TMPDIR; tmux send-keys ps; export "$n"=/x; tmux send-keys C-u; '
+            "tmux send-keys ql Enter",
+            "tmux send-keys ps; export `echo TMUX`=/x; tmux send-keys C-u; "
+            "tmux send-keys ql Enter",
+        ],
+    )
+    def test_computed_environment_name_fails_closed(
+        self, validator: SqlSafetyValidator, command: str
+    ) -> None:
+        result = validator.validate(inp=_make_input(command=command))
+
+        assert result is not None
+
+    @pytest.mark.parametrize(
         ("command", "binary"),
         [
             (
@@ -1558,6 +1635,9 @@ class TestKeystrokeStreams:
             "screen -dmS build make",
             "tmux bind-key x send-keys 'make test' Enter",
             "tmux 'send-keys ls Enter'",
+            "tmux send-keys -tdevel 'ls' Enter",
+            "tmux 'list-sessions ; list-windows'",
+            "env -i PATH=/usr/bin tmux ls",
         ],
     )
     def test_allows_harmless_keystroke_streams(
