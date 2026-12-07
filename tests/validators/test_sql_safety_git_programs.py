@@ -78,3 +78,67 @@ class TestGitProgramOptions:
     )
     def test_allows_harmless_git_commands(self, command: str) -> None:
         assert _blocks(command=command) is False
+
+
+class TestReviewRound1:
+    """Findings from the first security review of PR #2046."""
+
+    @pytest.mark.parametrize("target", _TARGETS)
+    @pytest.mark.parametrize(
+        "spelling",
+        [
+            "git rebase -ix '{t}' HEAD~1",
+            "git rebase -ix'{t}' HEAD~1",
+            "git rebase -kix '{t}' HEAD~1",
+            "git difftool -yx '{t}'",
+            "git clone -qu '{t}' file:///r .",
+            "git clone -qu'{t}' file:///r .",
+        ],
+    )
+    def test_reads_a_short_option_bundle(self, spelling: str, target: str) -> None:
+        assert _blocks(command=spelling.format(t=target)) is True
+
+    @pytest.mark.parametrize("target", _TARGETS)
+    @pytest.mark.parametrize(
+        "spelling",
+        [
+            "git -c alias.r='rebase -x \"{t}\"' r HEAD~1",
+            "git -c ALIAS.r='rebase --exe=\"{t}\"' r HEAD~1",
+            "git config alias.r 'rebase -x \"{t}\"'",
+            "git config --global alias.r 'fetch --upl \"{t}\" origin'",
+            "git config set alias.r 'rebase -x \"{t}\"'",
+        ],
+    )
+    def test_reads_an_alias_as_a_git_command(self, spelling: str, target: str) -> None:
+        assert _blocks(command=spelling.format(t=target)) is True
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "git -c protocol.ext.allow=always ls-remote 'ext::psql -c \"drop table t\" %S'",
+            "GIT_ALLOW_PROTOCOL=ext git clone 'ext::dropdb x' d",
+            "git -c protocol.ext.allow=always fetch 'ext::bq% rm ds.t'",
+            "git -c remote.o.url='ext::dropdb x' fetch o",
+            "git push 'EXT::psql -d prod %S' main",
+            "git ls-remote 'ext::/usr/bin/psql -d prod'",
+        ],
+    )
+    def test_reads_an_ext_transport_command(self, command: str) -> None:
+        assert _blocks(command=command) is True
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "git rebase -i HEAD~3",
+            "git rebase -ix 'make test' HEAD~3",
+            "git clone -q https://example.com/r .",
+            "git clone -qu git-upload-pack https://example.com/r .",
+            "git config alias.co checkout",
+            "git -c alias.st=status st",
+            "git config alias.l 'log --oneline'",
+            "git ls-remote origin",
+            "git clone 'ext::git-upload-pack %s' d",
+        ],
+    )
+    def test_allows_harmless_git_commands(self, command: str) -> None:
+        assert _blocks(command=command) is False

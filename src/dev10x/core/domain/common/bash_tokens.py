@@ -1480,7 +1480,14 @@ _FALLBACK_EXEC_OPTIONS = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
 # `{` opens a group only as a word of its own (`{psql,-d,x}` is a word).
 # A span that does not close stops at the next paren or line end, so no
 # character is read by more than two attempts.
-_FALLBACK_TOKEN_RE = re.compile(r"[|;&()\n]|\{(?=\s|$)|(?:\$\([^()\n]*\)|`[^`\n]*`|[^\s|;&()])+")
+# A backslash takes the next non-blank character into the word, so `a\;`
+# is one word and `a\\;` ends before the `;` (GH-2010). Every alternative
+# of the word loop starts on a distinct character class, except the
+# escape pair, which is tried before the lone backslash; the loop never
+# has to give characters back, so the scan stays linear.
+_FALLBACK_TOKEN_RE = re.compile(
+    r"[|;&()\n]|\{(?=\s|$)|(?:\$\([^()\n]*\)|`[^`\n]*`|\\\S|\\|[^\s|;&()\\])+"
+)
 # A program word the caller must read by decoding or by its letters:
 # escapes, substitutions and brace lists (GH-2010).
 _FALLBACK_SHAPE_RE = re.compile(r"\\|\$\(|`|\{|\.\.")
@@ -3115,11 +3122,24 @@ _GIT_PROGRAM_LONG_OPTIONS: dict[str, frozenset[str]] = {
     "fetch-pack": frozenset({"upload-pack", "exec"}),
     "send-pack": frozenset({"receive-pack", "exec"}),
 }
+# Short options may be bundled (`-ix cmd`, `-qucmd`): the first of these
+# letters in a bundle takes the rest of the word, or the next word.
 _GIT_PROGRAM_SHORT_OPTIONS: dict[str, frozenset[str]] = {
-    "rebase": frozenset({"-x"}),
-    "difftool": frozenset({"-x"}),
-    "clone": frozenset({"-u"}),
+    "rebase": frozenset({"x"}),
+    "difftool": frozenset({"x"}),
+    "clone": frozenset({"u"}),
 }
+_SHORT_OPTION_PREFIX = "-"
+# An alias that is not a `!` shell command runs as `git <value>`, so its
+# own exec options count (GH-2010): `-c alias.r='rebase -x cmd'`.
+_GIT_ALIAS_PREFIX = "alias."
+_GIT_COMMAND = "git"
+# `ext::<command> <args>` makes git start <command> as the transport.
+# `%S`/`%s` expand to the service name, `% ` is a literal blank and `%%`
+# a percent; any other `%X` is dropped.
+_GIT_EXT_PREFIX = "ext::"
+_GIT_EXT_PLACEHOLDER_RE = re.compile(r"%(.)", re.DOTALL)
+_GIT_EXT_PLACEHOLDERS = {"S": "git-upload-pack", "s": "upload-pack", " ": " ", "%": "%"}
 _GIT_CONFIG_OPTION = "config"
 _LONG_OPTION_PREFIX = "--"
 _GIT_FILTER_BRANCH = "filter-branch"
@@ -3154,10 +3174,26 @@ def _git_long_option(*, word: str, options: frozenset[str]) -> str:
     return next((option for option in sorted(options) if option.startswith(name)), "")
 
 
+def _git_short_bundle_commands(*, parts: list[str], letters: frozenset[str]) -> list[str]:
+    commands: list[str] = []
+    for idx, word in enumerate(parts[1:], start=1):
+        if not word.startswith(_SHORT_OPTION_PREFIX) or word.startswith(_LONG_OPTION_PREFIX):
+            continue
+        bundle = word[1:]
+        at = next((pos for pos, letter in enumerate(bundle) if letter in letters), -1)
+        if at < 0:
+            continue
+        value = bundle[at + 1 :]
+        if not value:
+            value = parts[idx + 1] if idx + 1 < len(parts) else ""
+        commands.append(value)
+    return commands
+
+
 def _git_program_commands(*, parts: list[str], subcommand: str) -> list[str]:
     options = _GIT_PROGRAM_LONG_OPTIONS[subcommand]
-    commands = _program_option_commands(
-        parts=parts, options=_GIT_PROGRAM_SHORT_OPTIONS.get(subcommand, frozenset())
+    commands = _git_short_bundle_commands(
+        parts=parts, letters=_GIT_PROGRAM_SHORT_OPTIONS.get(subcommand, frozenset())
     )
     for idx, word in enumerate(parts[1:], start=1):
         option = _git_long_option(word=word, options=options)
@@ -3169,6 +3205,57 @@ def _git_program_commands(*, parts: list[str], subcommand: str) -> list[str]:
         if option == _GIT_CONFIG_OPTION:
             value = value.partition("=")[2].lstrip(_GIT_SHELL_ALIAS)
         commands.append(value)
+    return commands
+
+
+def _git_alias_values(*, parts: list[str]) -> list[str]:
+    values = [
+        value
+        for name, equals, value in (
+            pair.partition("=")
+            for pair in _program_option_commands(parts=parts, options=_GIT_CONFIG_OPTIONS)
+        )
+        if equals and name.lower().startswith(_GIT_ALIAS_PREFIX)
+    ]
+    if _GIT_CONFIG_SUBCOMMAND in parts[1:]:
+        start = parts.index(_GIT_CONFIG_SUBCOMMAND, 1) + 1
+        words = [word for word in parts[start:] if not word.startswith(_SHORT_OPTION_PREFIX)]
+        values.extend(
+            words[idx + 1]
+            for idx, word in enumerate(words[:-1])
+            if word.lower().startswith(_GIT_ALIAS_PREFIX)
+        )
+    return values
+
+
+def git_alias_commands(*, parts: list[str]) -> list[str]:
+    """``git <value>`` for each alias ``parts`` defines that is not a ``!``
+    shell command, so the walk reads the alias's own exec options."""
+    if not parts or _program_name(word=parts[0]) != _GIT_COMMAND:
+        return []
+    return [
+        f"{_GIT_COMMAND} {value}"
+        for value in _git_alias_values(parts=parts)
+        if value and not value.startswith(_GIT_SHELL_ALIAS)
+    ]
+
+
+def _git_ext_placeholder(match: re.Match[str]) -> str:
+    return _GIT_EXT_PLACEHOLDERS.get(match.group(1), "")
+
+
+def git_ext_commands(*, parts: list[str]) -> list[str]:
+    """The command each ``ext::`` transport in ``parts`` starts, as a URL
+    argument or as a ``key=ext::…`` config value."""
+    if not parts or _program_name(word=parts[0]) != _GIT_COMMAND:
+        return []
+    commands: list[str] = []
+    for word in parts[1:]:
+        if not word.lower().startswith(_GIT_EXT_PREFIX):
+            word = word.partition("=")[2]
+        if word.lower().startswith(_GIT_EXT_PREFIX):
+            remainder = word[len(_GIT_EXT_PREFIX) :]
+            commands.append(_GIT_EXT_PLACEHOLDER_RE.sub(_git_ext_placeholder, remainder).strip())
     return commands
 
 
@@ -3209,4 +3296,6 @@ def git_exec_commands(*, parts: list[str]) -> list[str]:
         commands.append(_git_foreach_command(words=words))
     if _GIT_BISECT in words:
         commands.append(_git_bisect_command(words=words))
+    commands.extend(git_alias_commands(parts=parts))
+    commands.extend(git_ext_commands(parts=parts))
     return [command for command in commands if command]
