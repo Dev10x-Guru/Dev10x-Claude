@@ -353,6 +353,49 @@ class TestBackslashParity:
         assert fallback_calls(text=text, names=_PSQL) == []
 
 
+class TestEscapedOperators:
+    """GH-2010 (PR #2046 review): `\\;` is a literal `;` in the word, not an
+    operator, so the value ends there and the next word is the program."""
+
+    @pytest.mark.parametrize("operator", [";", "|", "&", "(", ")"])
+    @pytest.mark.parametrize(
+        "template",
+        [
+            "FOO=a\\{op} psql -c 'drop table t'" + _UNCLOSED_DOUBLE,
+            "if x; then FOO=a\\{op} dropdb prod; fi" + _UNCLOSED_DOUBLE,
+            "FOO=\\{op} bq rm ds.t" + _UNCLOSED_SINGLE,
+        ],
+    )
+    def test_finds_the_program_after_the_value(self, template: str, operator: str) -> None:
+        assert _blocks(command=template.format(op=operator)) is True
+
+    @pytest.mark.parametrize(
+        ("text", "end"),
+        [
+            ("FOO=a\\; psql", 12),
+            ("FOO=a\\\\; psql", 13),
+            ("FOO=a\\| psql", 12),
+        ],
+    )
+    def test_reports_where_the_call_ends(self, text: str, end: int) -> None:
+        assert [call.end for call in fallback_calls(text=text, names=_PSQL)] == [end]
+
+    def test_an_escaped_backslash_leaves_the_operator(self) -> None:
+        assert _FALLBACK_TOKEN_RE.findall("a\\\\;b") == ["a\\\\", ";", "b"]
+
+    @pytest.mark.parametrize(
+        ("text", "count"),
+        [
+            ("\\;" * 200, 1),
+            ("a\\\\;" * 200, 400),
+            ("\\" * 401, 1),
+            ("\\ " * 200, 200),
+        ],
+    )
+    def test_token_count_is_linear(self, text: str, count: int) -> None:
+        assert len(_FALLBACK_TOKEN_RE.findall(text)) == count
+
+
 class TestFriction:
     @pytest.mark.parametrize(
         "command",
