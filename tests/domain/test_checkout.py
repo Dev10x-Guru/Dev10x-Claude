@@ -14,31 +14,12 @@ from dev10x.core.domain.checkout import (
     resolve_checkout,
 )
 from dev10x.core.domain.git_context import GitContext
-
-
-def _git(*args: str, cwd: Path) -> None:
-    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, timeout=30)
-
-
-def _commit(*, repo: Path, name: str) -> None:
-    (repo / name).write_text(name)
-    _git("add", name, cwd=repo)
-    _git("commit", "-m", name, cwd=repo)
+from tests.fakers.git_origin import FEATURE_BRANCH, commit_file, make_clone_on_empty_feature
 
 
 @pytest.fixture
 def clone(tmp_path: Path) -> Path:
-    origin = tmp_path / "origin.git"
-    work = tmp_path / "work"
-    _git("init", "--bare", "--initial-branch=develop", str(origin), cwd=tmp_path)
-    _git("clone", str(origin), str(work), cwd=tmp_path)
-    _git("config", "user.email", "t@example.com", cwd=work)
-    _git("config", "user.name", "t", cwd=work)
-    _git("checkout", "-b", "develop", cwd=work)
-    _commit(repo=work, name="base.txt")
-    _git("push", "-u", "origin", "develop", cwd=work)
-    _git("checkout", "-b", "janusz/GH-2045/feature", cwd=work)
-    return work
+    return make_clone_on_empty_feature(root=tmp_path)
 
 
 class TestResolveCheckout:
@@ -47,13 +28,13 @@ class TestResolveCheckout:
 
         assert checkout == ResolvedCheckout(
             cwd=str(clone.resolve()),
-            branch="janusz/GH-2045/feature",
+            branch=FEATURE_BRANCH,
         )
 
-    def test_outside_a_repo_degrades_to_unknown(self, tmp_path: Path) -> None:
+    def test_outside_a_repo_the_cwd_is_none(self, tmp_path: Path) -> None:
         checkout = resolve_checkout(context=GitContext(cwd=str(tmp_path)))
 
-        assert checkout.cwd == "unknown"
+        assert checkout.cwd is None
 
     def test_payload_carries_cwd_and_branch(self) -> None:
         checkout = ResolvedCheckout(cwd="/wt", branch="feature")
@@ -65,29 +46,30 @@ class TestCommitsAhead:
     def test_an_empty_branch_is_zero_ahead(self, clone: Path) -> None:
         count = commits_ahead(
             context=GitContext(cwd=str(clone)),
-            head="janusz/GH-2045/feature",
+            head=FEATURE_BRANCH,
             base_branch=None,
         )
 
         assert count == 0
 
     def test_counts_commits_past_the_detected_base(self, clone: Path) -> None:
-        _commit(repo=clone, name="one.txt")
-        _commit(repo=clone, name="two.txt")
+        commit_file(repo=clone, name="one.txt")
+        commit_file(repo=clone, name="two.txt")
 
         count = commits_ahead(
             context=GitContext(cwd=str(clone)),
-            head="janusz/GH-2045/feature",
+            head=FEATURE_BRANCH,
             base_branch=None,
         )
 
         assert count == 2
 
-    def test_an_explicit_base_is_used_as_given(self, clone: Path) -> None:
+    @pytest.mark.parametrize("base_branch", ["main", "origin/main"])
+    def test_an_explicit_base_is_measured_against_origin(self, base_branch: str) -> None:
         context = MagicMock()
         context.run.return_value = "3"
 
-        count = commits_ahead(context=context, head="feature", base_branch="main")
+        count = commits_ahead(context=context, head="feature", base_branch=base_branch)
 
         assert count == 3
         context.run.assert_called_once()
@@ -109,7 +91,7 @@ class TestCommitsAhead:
     def test_no_resolvable_base_is_undetermined(self, clone: Path) -> None:
         count = commits_ahead(
             context=GitContext(cwd=str(clone)),
-            head="janusz/GH-2045/feature",
+            head=FEATURE_BRANCH,
             base_branch="no-such-base",
         )
 

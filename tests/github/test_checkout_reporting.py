@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import subprocess
 from collections.abc import Iterator
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -19,6 +20,8 @@ from dev10x.coding import github as gh
 from dev10x.coding.git import push_safe
 from dev10x.core.domain.common.result import ErrorResult, SuccessResult, ok
 from dev10x.core.github import _gateway as gateway
+from dev10x.core.subprocess_utils import use_cwd
+from tests.fakers.git_origin import FEATURE_BRANCH, make_clone_on_empty_feature
 
 _JOB_STORY = (
     "**When** a crew worker opens a PR, **the foreman wants** it to come "
@@ -93,20 +96,39 @@ class TestCreatePrRefusesAnEmptyHead:
         assert result.details == {
             "cwd": "/work/dispatcher",
             "branch": "janusz/GH-8/gchat-pubsub",
+            "head": "janusz/GH-8/gchat-pubsub",
             "commits_ahead": 0,
         }
 
     @pytest.mark.asyncio
-    async def test_head_is_the_branch_measured(self, git_context: MagicMock, script) -> None:
+    async def test_without_head_the_fix_names_cwd_and_head(self, refused) -> None:
+        result = await refused
+
+        assert "pass cwd= (your worktree path) and head=" in result.error
+
+    @pytest.fixture
+    def refused_head(self, git_context: MagicMock, script: AsyncMock) -> ErrorResult:
         git_context.run.return_value = "0"
+        return gh.create_pr(title="t", issue_id="GH-2045", body=_BODY, head="janusz/GH-2045/fix")
 
-        result = await gh.create_pr(
-            title="t", issue_id="GH-2045", body=_BODY, head="janusz/GH-2045/fix"
-        )
+    @pytest.mark.asyncio
+    async def test_head_is_the_branch_measured(self, refused_head, git_context) -> None:
+        result = await refused_head
 
-        assert isinstance(result, ErrorResult)
-        assert "janusz/GH-2045/fix" in result.error
         assert "origin/develop..janusz/GH-2045/fix" in git_context.run.call_args.args
+        assert result.details == {
+            "cwd": "/work/dispatcher",
+            "branch": "janusz/GH-8/gchat-pubsub",
+            "head": "janusz/GH-2045/fix",
+            "commits_ahead": 0,
+        }
+
+    @pytest.mark.asyncio
+    async def test_with_head_the_fix_does_not_ask_for_head_again(self, refused_head) -> None:
+        result = await refused_head
+
+        assert "head='janusz/GH-2045/fix' has no commits" in result.error
+        assert "and head=" not in result.error
 
     @pytest.mark.asyncio
     async def test_the_explicit_base_is_measured(self, git_context: MagicMock, script) -> None:
@@ -125,6 +147,20 @@ class TestCreatePrReportsTheCheckout:
         assert result.value["checkout"] == {
             "cwd": "/work/dispatcher",
             "branch": "janusz/GH-8/gchat-pubsub",
+            "head": "janusz/GH-8/gchat-pubsub",
+            "commits_ahead": 2,
+        }
+
+    @pytest.mark.asyncio
+    async def test_an_explicit_head_is_reported_apart_from_the_branch(
+        self, git_context, script
+    ) -> None:
+        result = await gh.create_pr(title="t", issue_id="GH-2045", body=_BODY, head="worker-B")
+
+        assert result.value["checkout"] == {
+            "cwd": "/work/dispatcher",
+            "branch": "janusz/GH-8/gchat-pubsub",
+            "head": "worker-B",
             "commits_ahead": 2,
         }
 
@@ -141,13 +177,21 @@ class TestCreatePrReportsTheCheckout:
         script.assert_called_once()
 
 
-@pytest.mark.usefixtures("resolved_repo", "readback")
+@pytest.mark.usefixtures("git_context", "resolved_repo", "readback")
 class TestPrWritesReportTheCheckout:
+    @pytest.mark.parametrize(
+        "transport, call",
+        [
+            ("async_run", lambda: gh.pr_ready(pr_number=7)),
+            ("_gh_api_raw", lambda: gh.update_pr(pr_number=7, body=_BODY)),
+        ],
+        ids=["pr_ready", "update_pr"],
+    )
     @pytest.mark.asyncio
-    async def test_pr_ready(self, git_context) -> None:
-        with patch("dev10x.core.github._gateway.async_run", new_callable=AsyncMock) as run:
-            run.return_value = _completed()
-            result = await gh.pr_ready(pr_number=7)
+    async def test_payload_names_the_checkout(self, transport: str, call) -> None:
+        with patch.object(gateway, transport, new_callable=AsyncMock) as mock_transport:
+            mock_transport.return_value = _completed()
+            result = await call()
 
         assert isinstance(result, SuccessResult)
         assert result.value["checkout"] == {
@@ -155,17 +199,26 @@ class TestPrWritesReportTheCheckout:
             "branch": "janusz/GH-8/gchat-pubsub",
         }
 
-    @pytest.mark.asyncio
-    async def test_update_pr(self, git_context) -> None:
-        with patch("dev10x.core.github._gateway._gh_api_raw", new_callable=AsyncMock) as api:
-            api.return_value = _completed()
-            result = await gh.update_pr(pr_number=7, body=_BODY)
 
-        assert isinstance(result, SuccessResult)
-        assert result.value["checkout"] == {
-            "cwd": "/work/dispatcher",
-            "branch": "janusz/GH-8/gchat-pubsub",
+@pytest.mark.usefixtures("readback")
+class TestCreatePrRefusesAnEmptyHeadInARealRepo:
+    """Not mock-only: a real clone whose feature branch sits on origin/develop."""
+
+    @pytest.mark.asyncio
+    async def test_nothing_is_pushed(self, tmp_path: Path, script: AsyncMock) -> None:
+        clone = make_clone_on_empty_feature(root=tmp_path)
+
+        with use_cwd(str(clone)):
+            result = await gh.create_pr(title="t", issue_id="GH-2045", body=_BODY)
+
+        assert isinstance(result, ErrorResult)
+        assert result.details == {
+            "cwd": str(clone.resolve()),
+            "branch": FEATURE_BRANCH,
+            "head": FEATURE_BRANCH,
+            "commits_ahead": 0,
         }
+        script.assert_not_called()
 
 
 class TestPushSafeReportsRatherThanRefuses:

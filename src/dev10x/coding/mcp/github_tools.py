@@ -724,7 +724,7 @@ async def create_pr(
 
     Returns:
         Dictionary with keys: pr_number (int), url (str), and checkout
-        (cwd, branch, commits_ahead) naming the checkout the call
+        (cwd, branch, head, commits_ahead) naming the checkout the call
         resolved. A head with zero commits ahead of the base is refused
         before anything is pushed (GH-2045).
     """

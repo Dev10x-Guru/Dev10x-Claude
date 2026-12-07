@@ -222,15 +222,18 @@ BOTH MODES:
     path, keeping the rest of the command exactly as written.
   - files → absolute paths under {{worktree_path}} for every
             Read / Write / Edit / Grep call
-  - MCP → pass `cwd="{{worktree_path}}"` on EVERY MCP call, and on
-          every write without exception: create_pr, push_safe,
-          pr_ready, update_pr (GH-2045). The Mode P / Mode C self-test
-          proves nothing about MCP — the server falls back to its own
+  - MCP → pass `cwd="{{worktree_path}}"` on EVERY MCP call, reads and
+          writes alike (GH-2045). The Mode P / Mode C self-test proves
+          nothing about MCP — the server falls back to its own
           directory, which for a subagent is the DISPATCHER's checkout,
-          so an omitted `cwd` pushes the dispatcher's branch. Each of
-          those four returns a `checkout` object (`cwd`, `branch`):
-          if it does not name {{worktree_path}} and {{branch_name}},
-          the call acted on the wrong checkout — report it and STOP.
+          so an omitted `cwd` pushes the dispatcher's branch.
+          Four writes report where they acted — create_pr, push_safe,
+          pr_ready and update_pr return a `checkout` object (`cwd`,
+          `branch`; create_pr adds `head`). After each of those four,
+          if `checkout` does not name {{worktree_path}} and
+          {{branch_name}}, the call acted on the wrong checkout —
+          report it and STOP. Other tools return no `checkout`; `cwd=`
+          is your only guard there.
   - `git --git-dir=…`, chaining, and the rest are in the FATAL SHAPES
     block above — the `cd X` in the self-test is the ONE exception,
     and only as its own standalone Bash call.

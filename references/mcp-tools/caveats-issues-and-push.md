@@ -49,19 +49,24 @@ the write wrappers' `checkout` payload, `unresolved_threads` and
   wrapper resolves the MCP server's own directory, which for a subagent
   is its dispatcher's checkout. `create_pr`, `update_pr`, `pr_ready`
   and `push_safe` return a `checkout` object on success: `cwd` (the
-  resolved toplevel, or `unknown`) and `branch` (its HEAD). Compare it
-  with the worktree you meant before reporting success. `create_pr`
-  and `push_safe` add `commits_ahead`: the head's commits past
-  `origin/<base>`, or `null` when no base ref could be read.
+  resolved toplevel, or `null` outside a repo) and `branch` (its HEAD).
+  Compare it with the worktree you meant before reporting success.
+  `create_pr` and `push_safe` add `commits_ahead`: the head's commits
+  past `origin/<base>`, or `null` when no base ref could be read.
+  `create_pr` also adds `head`, the branch it measured and opened
+  (`head=` when given, else `branch`). Other tools return no
+  `checkout`, so `cwd=` is their only guard.
 
 - `create_pr` refuses a head with zero commits ahead of the base
   (GH-2045) before anything is pushed. The error names the resolved
-  directory and branch and carries them as `cwd`, `branch` and
-  `commits_ahead: 0`. The base is `base_branch=` when given, else the
-  first of `develop`, `development`, `main`, `master`, `trunk` on
-  origin, as `detect-base-branch.sh` picks it. An unreadable count
-  (`null`) does not refuse. `push_safe` only reports the count: a
-  zero-ahead push is how a new branch is first published.
+  directory and the head, and carries the same `cwd`, `branch`,
+  `head` and `commits_ahead: 0`. The base is `base_branch=` when given
+  (a leading `origin/` is accepted), else the first of `develop`,
+  `development`, `main`, `master`, `trunk` on origin, as
+  `detect-base-branch.sh` picks it. The guard fails open: only an
+  exact zero refuses, and an unreadable count (`null`, e.g. no
+  `origin/<base>` ref) does not. `push_safe` only reports the count:
+  a zero-ahead push is how a new branch is first published.
 
 - `push_safe` protection resolves in three tiers (GH-1031): a
   non-empty `protected_branches` argument, else the durable
