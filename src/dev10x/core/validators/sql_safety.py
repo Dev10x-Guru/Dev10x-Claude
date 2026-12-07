@@ -35,6 +35,7 @@ from dev10x.core.domain.common.bash_tokens import (
     CommandTooComplexError,
     ExpansionBudget,
     FallbackCall,
+    NestedCommand,
     ProgramProbe,
     UntokenizableCommandError,
     command_position_re,
@@ -1593,6 +1594,13 @@ STDIN_LETTERS_MSG = (
     "Database writes are NEVER permitted, whether spelled as SQL or as a "
     "client binary. Print the command for the user to run manually."
 )
+TYPED_LETTERS_MSG = (
+    "BLOCKED by db safety hook: keys typed into tmux or screen hold every "
+    "letter of `{binary}`, and their order across calls or targets is "
+    "unknown, so they may run `{binary}` (GH-2010).\n"
+    "Database writes are NEVER permitted, whether spelled as SQL or as a "
+    "client binary. Print the command for the user to run manually."
+)
 # What a stdin payload may spell from its letters (GH-2010), as
 # `_spells_psql` does for psql: `printf 'dro%sdb x\n' p | bash`. pg_restore
 # writes only with `-d`, so that option's letters count too.
@@ -1641,6 +1649,20 @@ def _letters_target_verdict(*, text: str) -> HookResult | None:
             return HookResult(message=STDIN_LETTERS_MSG.format(binary=name))
     if _BQ_LETTERS <= letters:
         return HookResult(message=_bq_write_message(detail=BQ_STDIN_LETTERS_DETAIL))
+    return None
+
+
+def _typed_letters_verdict(*, streams: Iterable[NestedCommand]) -> HookResult | None:
+    """Refuse an opaque typed line whose letters may spell a Postgres write
+    binary, as ``_spells_psql`` does for psql: pieces from several units
+    or targets cannot be put back in order (GH-2010)."""
+    for stream in streams:
+        if not stream.opaque:
+            continue
+        letters = set(stream.command)
+        for name, needed in _PG_LETTER_TARGETS:
+            if needed <= letters:
+                return HookResult(message=TYPED_LETTERS_MSG.format(binary=name))
     return None
 
 
@@ -2092,6 +2114,9 @@ class SqlSafetyValidator(ValidatorBase):
                 [segment.argv for segment in segments] for segments in _unit_segments(units=units)
             ]
         )
+        result = _typed_letters_verdict(streams=streams)
+        if result:
+            return result
         budget = _WalkBudget()
         try:
             # DX004's own walk adds runners behind `FOO='a b'`, which the

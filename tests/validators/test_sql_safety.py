@@ -1289,6 +1289,112 @@ class TestKeystrokeStreams:
     @pytest.mark.parametrize(
         "command",
         [
+            "tmux send-keys -t a ps; tmux send-keys -t a ql; tmux send-keys -t b x; "
+            "tmux send-keys -t a Enter",
+            "tmux set-buffer -b a ps; tmux set-buffer -b b x; tmux set-buffer -b a -a ql; "
+            "tmux paste-buffer -b a",
+            "tmux send-keys -t a dropdb; tmux send-keys -t b x; tmux send-keys -t a ' prod' Enter",
+            "tmux send-keys -t a create; tmux send-keys -t b x; tmux send-keys -t a 'db y' Enter",
+            "tmux -L x send-keys ps; tmux -L y send-keys z; tmux -L x send-keys ql Enter",
+        ],
+    )
+    def test_noise_typed_into_another_target_fails_closed(
+        self, validator: SqlSafetyValidator, command: str
+    ) -> None:
+        """H-1a: text typed elsewhere must not hide the target's line."""
+        result = validator.validate(inp=_make_input(command=command))
+
+        assert result is not None
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "tmux send-keys ps; tmux send-keys ql; tmux select-pane -t :.+; "
+            "tmux send-keys C-u; tmux select-pane -t :.-; tmux send-keys Enter",
+            "tmux send-keys ps; tmux send-keys ql; tmux selectp -t :.+; "
+            "tmux send-keys C-u; tmux lastp; tmux send-keys Enter",
+            "tmux send-keys drop; tmux next-window; tmux send-keys C-u; tmux last-window; "
+            "tmux send-keys 'db prod' Enter",
+            "tmux send-keys ps \\; select-pane -t :.+ \\; send-keys C-u \\; "
+            "select-pane -t :.- \\; send-keys ql Enter",
+            "screen -X stuff ps; screen -X select 1; screen -X stuff '^U'; "
+            "screen -X select 0; screen -X stuff 'ql\\n'",
+        ],
+    )
+    def test_pane_switch_without_a_target_fails_closed(
+        self, validator: SqlSafetyValidator, command: str
+    ) -> None:
+        """H-1b: a focus change makes a target-less piece's pane unknown."""
+        result = validator.validate(inp=_make_input(command=command))
+
+        assert result is not None
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "screen -r a -X stuff 'ps'; screen -r a -X stuff 'ql'; "
+            "screen -r b -X stuff '^U'; screen -r a -X stuff '\\n'",
+            "screen -x a -X stuff 'ps'; screen -x b -X stuff 'z'; screen -x a -X stuff 'ql\\n'",
+            "screen -ra -X stuff 'drop'; screen -rb -X stuff '^U'; screen -ra -X stuff 'db x\\n'",
+        ],
+    )
+    def test_screen_session_options_name_a_target(
+        self, validator: SqlSafetyValidator, command: str
+    ) -> None:
+        """H-1c: `screen -r`/`-x` pick a session as `-S` does."""
+        result = validator.validate(inp=_make_input(command=command))
+
+        assert result is not None
+
+    @pytest.mark.parametrize(
+        ("command", "binary"),
+        [
+            (
+                "tmux send-keys -l d; eval 'tmux send-keys -l ropd'; tmux send-keys -l b; "
+                "tmux send-keys -l ' x' Enter",
+                "dropdb",
+            ),
+            (
+                "tmux send-keys -l c; eval 'tmux send-keys -l reat'; tmux send-keys -l edb; "
+                "tmux send-keys -l ' x' Enter",
+                "createdb",
+            ),
+            (
+                "eval 'tmux send-keys -l d'; eval 'tmux send-keys -l r'; "
+                "eval 'tmux send-keys -l o'; eval 'tmux send-keys -l p'; "
+                "eval 'tmux send-keys -l db'; tmux send-keys -l ' x' Enter",
+                "dropdb",
+            ),
+            (
+                "eval 'tmux send-keys -l d'; tmux send-keys -l r; eval 'tmux send-keys -l o'; "
+                "eval 'tmux send-keys -l p'; eval 'tmux send-keys -l d'; "
+                "tmux send-keys -l 'b x' Enter",
+                "dropdb",
+            ),
+            (
+                "eval 'tmux send-keys -l pg_'; eval 'tmux send-keys -l re'; "
+                "eval 'tmux send-keys -l store'; eval 'tmux send-keys -l \" -d\"'; "
+                "eval 'tmux send-keys -l \" app\"'; tmux send-keys -l ' x.tar' Enter",
+                "pg_restore",
+            ),
+            (
+                "tmux send-keys -t a drop; tmux send-keys -t b x; tmux send-keys -t a db",
+                "dropdb",
+            ),
+        ],
+    )
+    def test_write_binaries_typed_across_units_are_judged_by_letters(
+        self, validator: SqlSafetyValidator, command: str, binary: str
+    ) -> None:
+        """H-2a/H-2b: the letters line spells a write binary, as for psql."""
+        result = validator.validate(inp=_make_input(command=command))
+
+        assert result is not None
+        assert f"`{binary}`" in result.message
+
+    @pytest.mark.parametrize(
+        "command",
+        [
             "GIT_PAGER='dropdb prod' git -p log",
             "EDITOR='dropdb prod' git commit",
             "export PAGER='createdb x'; man ls",
@@ -1321,6 +1427,14 @@ class TestKeystrokeStreams:
             "tmux -L work send-keys -t a 'ls' Enter",
             "tmux send-keys -t a ls Enter; tmux send-keys -t b C-u",
             "GIT_PAGER='less -R' git -p log",
+            "tmux send-keys -t a 'ls' Enter; tmux send-keys -t b 'make test' Enter",
+            "screen -r a -X stuff 'echo hi\\n'",
+            "screen -x a -X stuff 'ls\\n'; screen -x b -X stuff 'make\\n'",
+            "tmux select-pane -t :.+",
+            "tmux select-pane -t :.+; tmux send-keys 'ls' Enter; tmux send-keys 'make test' Enter",
+            "screen -X select 1; screen -X stuff 'ls\\n'; screen -X stuff 'make\\n'",
+            "eval 'tmux send-keys -l make'; tmux send-keys -l ' test' Enter; "
+            "tmux send-keys -t b 'ls' Enter",
         ],
     )
     def test_allows_harmless_keystroke_streams(

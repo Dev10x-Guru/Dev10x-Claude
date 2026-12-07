@@ -901,6 +901,71 @@ class TestNestedCommands:
 
         assert NestedCommand(command="psql", opaque=True) in typed_stream(segments=segments)
 
+    @pytest.mark.parametrize(
+        ("command", "letters"),
+        [
+            (
+                "tmux send-keys -t a ps; tmux send-keys -t a ql; tmux send-keys -t b x; "
+                "tmux send-keys -t a Enter",
+                "psqlx",
+            ),
+            ("tmux set-buffer -b a ps; tmux set-buffer -b b x; tmux set-buffer -b a ql", "psxql"),
+            (
+                "tmux send-keys ps; tmux send-keys ql; tmux select-pane -t :.+; "
+                "tmux send-keys C-u; tmux select-pane -t :.-; tmux send-keys Enter",
+                "psql",
+            ),
+            ("tmux send-keys ps \\; selectp -t :.+ \\; send-keys ql", "psql"),
+            ("screen -r a -X stuff ps; screen -r b -X stuff z; screen -r a -X stuff ql", "pszql"),
+            ("screen -x a -X stuff ps; screen -x b -X stuff z; screen -x a -X stuff ql", "pszql"),
+            ("screen -X stuff ps; screen -X select 1; screen -X stuff ql", "psql"),
+        ],
+    )
+    def test_several_or_unknown_targets_add_an_opaque_letter_line(
+        self, command: str, letters: str
+    ) -> None:
+        segments = [segment.argv for segment in command_segments(command=command)]
+
+        assert NestedCommand(command=letters, opaque=True) in typed_stream(segments=segments)
+
+    @pytest.mark.parametrize(
+        ("command", "line"),
+        [
+            ("tmux send-keys -t a ps; tmux send-keys -t b x; tmux send-keys -t a ql", "psql"),
+            (
+                "screen -S a -X stuff dr; screen -S b -X stuff z; screen -S a -X stuff opdb",
+                "dropdb",
+            ),
+        ],
+    )
+    def test_several_targets_replay_each_target_alone(self, command: str, line: str) -> None:
+        segments = [segment.argv for segment in command_segments(command=command)]
+
+        assert NestedCommand(command=line) in typed_stream(segments=segments)
+
+    def test_one_target_with_a_focus_change_keeps_one_replay(self) -> None:
+        segments = [
+            segment.argv
+            for segment in command_segments(
+                command="tmux send-keys ls; tmux select-pane -t :.+; tmux send-keys ' -la'"
+            )
+        ]
+
+        assert typed_stream(segments=segments) == [
+            NestedCommand(command="ls -la"),
+            NestedCommand(command="ls -la", opaque=True),
+        ]
+
+    @pytest.mark.parametrize("count", [8, 64, 512])
+    def test_per_target_replays_stay_linear(self, count: int) -> None:
+        """Every key lands in one target's line, so the replays cost O(keys)."""
+        segments = [("tmux", "send-keys", "-t", f"t{index}", "ab") for index in range(count)]
+
+        streams = typed_stream(segments=segments)
+
+        assert len(streams) == count + 2
+        assert sum(len(stream.command) for stream in streams) == 3 * 2 * count
+
     def test_streams_across_units_replay_every_unit_order(self) -> None:
         units = [
             [segment.argv for segment in command_segments(command=unit)]
