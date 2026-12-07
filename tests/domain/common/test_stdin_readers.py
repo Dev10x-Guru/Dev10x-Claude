@@ -8,12 +8,24 @@ from dev10x.core.domain.common.bash_tokens import (
     CommandTooComplexError,
     command_segments,
     inline_stdin_texts,
+    interpreter_base,
     interpreter_reads_stdin,
     reads_stdin_script,
     stdin_producer_range,
     stdin_producers,
     xargs_command,
 )
+from dev10x.core.domain.common.exec_capable import is_interpreter
+
+
+class _CountingStr(str):
+    """A name that counts how often its characters are read."""
+
+    reads = 0
+
+    def __getitem__(self, key: int | slice) -> str:  # type: ignore[override]
+        self.reads += 1
+        return str.__getitem__(self, key)
 
 
 class TestReadsStdinScript:
@@ -102,6 +114,121 @@ class TestReadsStdinScript:
     )
     def test_true_for_an_interpreter_reading_its_script(self, parts: list[str]) -> None:
         assert reads_stdin_script(parts=parts) is True
+
+    @pytest.mark.parametrize(
+        "parts",
+        [
+            ["python3.13t", "-"],
+            ["python3.12d"],
+            ["python3", "-uW", "ignore", "-"],
+            ["node", "--env-file", ".env", "-"],
+            ["node", "--env-file-if-exists", ".env"],
+            ["node", "--disable-warning", "X", "-"],
+            ["node", "--redirect-warnings", "f"],
+            ["node", "--watch-path", "p", "-"],
+            ["node", "-r", "dotenv/config", "-"],
+            ["node", "--import", "tsx", "-"],
+            ["node", "--loader", "ts-node/esm"],
+            ["uv", "run", "python3", "-"],
+            ["uv", "run", "--with", "requests", "python", "-"],
+            ["uv", "--directory", "app", "run", "python3"],
+            ["poetry", "run", "python", "-"],
+            ["pipenv", "run", "python", "-"],
+            ["npx", "node", "-"],
+            ["npx", "-y", "node", "-"],
+            ["pipx", "run", "python", "-"],
+            ["conda", "run", "-n", "x", "python", "-"],
+            ["dotenv", "run", "--", "python3", "-"],
+            ["direnv", "exec", ".", "python3", "-"],
+            ["deno", "run", "-"],
+            ["deno", "run", "--config", "deno.json", "-"],
+            ["bun", "run", "-"],
+            ["tsx"],
+            ["tsx", "-"],
+            ["julia", "-"],
+            ["julia"],
+            ["tclsh"],
+            ["groovy", "-"],
+            ["groovy", "-cp", "lib", "-"],
+            ["make", "-f", "-"],
+            ["make", "all", "-f", "-"],
+            ["make", "-j", "4", "-f", "-"],
+            ["make", "-C", "dir", "--file=-"],
+            ["sed", "-f", "-", "notes.txt"],
+            ["sed", "-n", "-f", "/dev/stdin", "notes.txt"],
+        ],
+    )
+    def test_true_for_a_launched_or_newer_interpreter(self, parts: list[str]) -> None:
+        assert reads_stdin_script(parts=parts) is True
+
+    @pytest.mark.parametrize(
+        "parts",
+        [
+            ["node", "--env-file", ".env", "app.js"],
+            ["node", "--watch-path", "src", "app.js"],
+            ["uv", "run", "pytest", "-k", "python"],
+            ["uv", "run", "python3", "app.py"],
+            ["uv", "sync"],
+            ["uv", "run"],
+            ["npx", "-y"],
+            ["poetry", "install"],
+            ["npx", "prettier", "--write", "node"],
+            ["conda", "run", "-n", "x", "pytest"],
+            ["direnv", "exec", ".", "pytest"],
+            ["direnv", "allow"],
+            ["deno", "run", "app.ts"],
+            ["deno", "fmt"],
+            ["bun", "run", "build"],
+            ["bun", "install"],
+            ["tsx", "watch.ts"],
+            ["julia", "-e", "1"],
+            ["julia", "script.jl"],
+            ["tclsh", "script.tcl"],
+            ["groovy"],
+            ["groovy", "-e", "1"],
+            ["make"],
+            ["make", "test"],
+            ["make", "-f", "Makefile", "all"],
+            ["sed", "s/a/b/", "notes.txt"],
+            ["sed", "-e", "s/a/b/", "-"],
+            ["sed", "-f", "script.sed", "-"],
+        ],
+    )
+    def test_false_for_a_launched_or_newer_interpreter_elsewhere(self, parts: list[str]) -> None:
+        assert reads_stdin_script(parts=parts) is False
+
+    def test_reads_a_version_suffix_in_linear_time(self) -> None:
+        reads: list[int] = []
+        for size in (1000, 2000):
+            counted = _CountingStr("1" * size + "x")
+            interpreter_base(name=counted)
+            reads.append(counted.reads)
+
+        assert reads[1] <= 2 * reads[0] + 4
+
+    @pytest.mark.parametrize(
+        ("name", "expected"),
+        [
+            ("python3.12", "python"),
+            ("python3.13t", "python"),
+            ("python3.12d", "python"),
+            ("lua5.4", "lua"),
+            ("php8.2", "php"),
+            ("perl", "perl"),
+            ("1111x", ""),
+            ("x", "x"),
+        ],
+    )
+    def test_drops_a_version_suffix(self, name: str, expected: str) -> None:
+        assert interpreter_base(name=name) == expected
+
+    @pytest.mark.parametrize(
+        "name",
+        ["python", "perl", "ruby", "node", "php", "lua", "luajit", "Rscript", "gawk"]
+        + ["mawk", "nawk", "deno", "bun", "tsx", "julia", "tclsh", "groovy", "pypy"],
+    )
+    def test_shares_the_exec_capable_interpreters(self, name: str) -> None:
+        assert is_interpreter(executable=name) is True
 
     @pytest.mark.parametrize(
         "parts",

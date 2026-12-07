@@ -2959,7 +2959,9 @@ class _Interpreter:
     ``script_options`` value names the script file (``awk -f -``). With
     no option deciding it, the first operand is the script when
     ``operand_is_script`` holds, and with no operand at all the script
-    comes from stdin when ``reads_bare`` holds.
+    comes from stdin when ``reads_bare`` holds. A ``verb`` must follow
+    the program (``deno run``), and a tool that ``permutes`` takes its
+    options after operands too (``make all -f -``).
     """
 
     elsewhere: frozenset[str] = frozenset()
@@ -2968,20 +2970,40 @@ class _Interpreter:
     script_options: frozenset[str] = frozenset()
     reads_bare: bool = True
     operand_is_script: bool = True
+    verb: str | None = None
+    permutes: bool = False
 
 
 _PYTHON = _Interpreter(
     elsewhere=frozenset({"-c", "-m"}),
     value_options=frozenset({"-W", "-X", "--check-hash-based-pycs"}),
 )
+_NODE_VALUE_OPTIONS = frozenset(
+    {"-r", "--require", "--import", "--loader", "--experimental-loader", "--input-type"}
+    | {"-C", "--conditions", "--title", "--inspect-port", "--env-file", "--env-file-if-exists"}
+    | {"--disable-warning", "--redirect-warnings", "--watch-path", "--diagnostic-dir"}
+    | {"--report-dir", "--report-directory", "--report-filename", "--icu-data-dir"}
+    | {"--openssl-config", "--tls-keylog", "--unhandled-rejections", "--dns-result-order"}
+    | {"--cpu-prof-dir", "--cpu-prof-name", "--heap-prof-dir", "--heap-prof-name"}
+    | {"--trace-event-categories", "--trace-event-file-pattern", "--localstorage-file"}
+    | {"--test-name-pattern", "--test-reporter", "--test-reporter-destination"}
+    | {"--secure-heap", "--secure-heap-min", "--stack-trace-limit", "--tsconfig"}
+)
 _NODE = _Interpreter(
     elsewhere=frozenset({"-e", "-p", "-c", "--eval", "--print", "--check"}),
-    value_options=frozenset(
-        {"-r", "--require", "--import", "--loader", "--experimental-loader", "--input-type"}
-        | {"-C", "--conditions", "--title", "--inspect-port"}
-    ),
+    value_options=_NODE_VALUE_OPTIONS,
 )
 _LUA = _Interpreter(elsewhere=frozenset({"-e"}), value_options=frozenset({"-l"}))
+_MAKE = _Interpreter(
+    value_options=frozenset(
+        {"-C", "--directory", "-I", "--include-dir", "-o", "--old-file", "--assume-old"}
+        | {"-W", "--what-if", "--new-file", "--assume-new"}
+    ),
+    script_options=frozenset({"-f", "--file", "--makefile"}),
+    reads_bare=False,
+    operand_is_script=False,
+    permutes=True,
+)
 _AWK = _Interpreter(
     value_options=frozenset({"-v", "-F", "--assign", "--field-separator"}),
     script_options=frozenset({"-f", "--file", "-E", "--exec", "-i", "--include"}),
@@ -3020,13 +3042,87 @@ _INTERPRETERS = {
         elsewhere=frozenset({"-l", "-r", "-e", "-T", "-V", "-c"}),
         value_options=frozenset({"-u", "-n"}),
     ),
+    "deno": _Interpreter(
+        value_options=frozenset(
+            {"-c", "--config", "--import-map", "--lock", "--cert", "--location", "--seed"}
+        ),
+        reads_bare=False,
+        verb="run",
+    ),
+    "bun": _Interpreter(
+        elsewhere=frozenset({"-e", "--eval", "-p", "--print"}),
+        value_options=frozenset({"--cwd", "--env-file", "-r", "--preload", "-c", "--config"}),
+        reads_bare=False,
+        verb="run",
+    ),
+    "tsx": _Interpreter(
+        elsewhere=frozenset({"-e", "-p", "--eval", "--print"}),
+        value_options=_NODE_VALUE_OPTIONS,
+    ),
+    "julia": _Interpreter(
+        elsewhere=frozenset({"-e", "-E", "--eval", "--print"}),
+        value_options=frozenset({"-p", "-t", "-J", "-L", "-C", "--sysimage", "--load"}),
+    ),
+    "tclsh": _Interpreter(value_options=frozenset({"-encoding"})),
+    "groovy": _Interpreter(
+        elsewhere=frozenset({"-e"}),
+        value_options=frozenset({"-cp", "-classpath", "--classpath"}),
+        reads_bare=False,
+    ),
+    "make": _MAKE,
+    "gmake": _MAKE,
+    # sed runs commands (GNU `e`) and writes files (`w`) from its script.
+    "sed": _Interpreter(
+        value_options=frozenset({"-e", "--expression", "-l", "--line-length"}),
+        attached_letters=frozenset("i"),
+        script_options=frozenset({"-f", "--file"}),
+        reads_bare=False,
+        operand_is_script=False,
+        permutes=True,
+    ),
 }
-# `python3.12`, `lua5.4`, `php8.2`: a version suffix keeps the interpreter.
-_INTERPRETER_VERSION_RE = re.compile(r"[\d.]+$")
+# `python3.12`, `lua5.4`, `python3.13t`: a version suffix keeps the
+# interpreter, and so does one build letter after it.
+_VERSION_CHARS = frozenset("0123456789.")
 # A probe fragment for the interpreters above, version suffixes included.
 STDIN_INTERPRETER_PATTERN = (
-    r"(?:python|pypy|perl|ruby|nodejs|node|php|luajit|lua|Rscript|[gmn]?awk|crontab)[\d.]*"
+    r"(?:python|pypy|perl|ruby|nodejs|node|php|luajit|lua|Rscript|[gmn]?awk|crontab"
+    r"|deno|bun|tsx|julia|tclsh|groovy|g?make|sed)[\d.]*"
 )
+# Launchers that run a command from their argv (GH-2010): the verb that
+# starts it, and the positional words before it (`direnv exec DIR cmd`).
+_LAUNCHERS: dict[str, tuple[str | None, int]] = {
+    "uv": ("run", 0),
+    "poetry": ("run", 0),
+    "pipenv": ("run", 0),
+    "pdm": ("run", 0),
+    "hatch": ("run", 0),
+    "rye": ("run", 0),
+    "pipx": ("run", 0),
+    "conda": ("run", 0),
+    "mamba": ("run", 0),
+    "micromamba": ("run", 0),
+    "dotenv": ("run", 0),
+    "direnv": ("exec", 1),
+    "npx": (None, 0),
+    "bunx": (None, 0),
+    "pnpm": ("exec", 0),
+}
+
+
+def interpreter_base(*, name: str) -> str:
+    """``name`` without a version suffix: ``python3.13t`` reads ``python``.
+
+    One pass from the end, so a long run of digits costs linear time.
+    """
+    end = len(name)
+    if end > 1 and name[end - 1].isalpha() and name[end - 2].isdigit():
+        end -= 1
+    while end and name[end - 1] in _VERSION_CHARS:
+        end -= 1
+    return name[:end]
+
+
 STDIN_READER_NAMES = (
     _SHELLS
     | _SCRIPT_SOURCERS
@@ -3071,9 +3167,9 @@ def reads_stdin_script(*, parts: list[str], budget: ExpansionBudget | None = Non
     name = _program_name(word=program[0])
     if name in _STDIN_SCRIPT_PROGRAMS:
         return True
-    interpreter = _INTERPRETERS.get(_INTERPRETER_VERSION_RE.sub("", name))
-    if interpreter is not None:
-        return _interpreter_reads_stdin(program=program, interpreter=interpreter)
+    interpreted = _interpreter_decision(program=program)
+    if interpreted is not None:
+        return interpreted
     if budget is None:
         budget = ExpansionBudget()
     if name == _SSHPASS:
@@ -3094,27 +3190,71 @@ def interpreter_reads_stdin(*, parts: list[str]) -> bool:
     ``crontab -``. That script is not shell text, so a caller judges it by
     its letters."""
     program, _ = _wrapper_walk(parts=parts)
-    if not program:
-        return False
-    name = _INTERPRETER_VERSION_RE.sub("", _program_name(word=program[0]))
-    interpreter = _INTERPRETERS.get(name)
-    return interpreter is not None and _interpreter_reads_stdin(
-        program=program, interpreter=interpreter
-    )
+    return bool(program) and bool(_interpreter_decision(program=program))
+
+
+def _interpreter_decision(*, program: list[str]) -> bool | None:
+    """Whether the interpreter ``program`` runs, behind any launcher,
+    reads its script on stdin; ``None`` when it runs no interpreter."""
+    launched = _launched_program(program=program)
+    interpreter = _interpreter_for(word=launched[0])
+    if interpreter is None:
+        return None
+    return _interpreter_reads_stdin(program=launched, interpreter=interpreter)
+
+
+def _interpreter_for(*, word: str) -> _Interpreter | None:
+    return _INTERPRETERS.get(interpreter_base(name=_program_name(word=word)))
+
+
+def _launched_program(*, program: list[str]) -> list[str]:
+    """The interpreter argv a launcher runs: ``uv run --with x python3 -``
+    runs ``python3 -``. Only the launcher's own options and their values
+    are skipped, so ``uv run pytest -k python`` stays ``uv run …``."""
+    launcher = _LAUNCHERS.get(_program_name(word=program[0]))
+    if launcher is None:
+        return program
+    verb, positionals = launcher
+    start = 1
+    if verb is not None:
+        if verb not in program[1:]:
+            return program
+        start = program.index(verb, 1) + 1
+    may_be_value = False
+    for idx in range(start + positionals, len(program)):
+        word = program[idx]
+        if _interpreter_for(word=word) is not None:
+            return program[idx:]
+        if word.startswith("-"):
+            may_be_value = word != "--" and "=" not in word
+        elif may_be_value:
+            may_be_value = False
+        else:
+            return program
+    return program
 
 
 def _interpreter_reads_stdin(*, program: list[str], interpreter: _Interpreter) -> bool:
     """``python3 -``, ``perl``, ``awk -f -`` or ``crontab -``: the script
     comes from stdin, not from an option or a file operand (GH-2010)."""
     idx = 1
+    if interpreter.verb is not None:
+        if program[1:2] != [interpreter.verb]:
+            return False
+        idx = 2
     names_a_script = False
+    operand: str | None = None
     while idx < len(program):
         word = program[idx]
         if word == "--":
             idx += 1
             break
         if not word.startswith("-") or word == "-":
-            break
+            if not interpreter.permutes:
+                break
+            operand = word if operand is None else operand
+            idx += 1
+            continue
         option = _interpreter_option(
             word=word, following=program[idx + 1 : idx + 2], interpreter=interpreter
         )
@@ -3125,11 +3265,13 @@ def _interpreter_reads_stdin(*, program: list[str], interpreter: _Interpreter) -
                 return True
             names_a_script = True
         idx += option.width
-    if names_a_script or (idx < len(program) and not interpreter.operand_is_script):
+    if operand is None and idx < len(program):
+        operand = program[idx]
+    if names_a_script or (operand is not None and not interpreter.operand_is_script):
         return False
-    if idx >= len(program):
+    if operand is None:
         return interpreter.reads_bare
-    return program[idx] in _STDIN_PATHS
+    return operand in _STDIN_PATHS
 
 
 @dataclass(frozen=True)
@@ -3152,11 +3294,13 @@ def _interpreter_option(
     first letter that carries the script or takes a value; that letter's
     value is the rest of the word, or the next word when none is left."""
     takes_value = interpreter.value_options | interpreter.script_options
+    if word in interpreter.elsewhere:
+        return _InterpreterOption(name=word, value="", width=1)
+    if word in takes_value:
+        return _InterpreterOption(name=word, value="".join(following), width=2)
     if word.startswith("--"):
-        name, equals, value = word.partition("=")
-        if equals or name not in takes_value:
-            return _InterpreterOption(name=name, value=value, width=1)
-        return _InterpreterOption(name=name, value="".join(following), width=2)
+        name, _, value = word.partition("=")
+        return _InterpreterOption(name=name, value=value, width=1)
     letters = word[1:]
     for position, letter in enumerate(letters):
         name = f"-{letter}"
