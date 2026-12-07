@@ -1516,28 +1516,41 @@ def _fallback_bare(*, word: str) -> str:
     return word.replace("'", "").replace('"', "").replace("\\", "")
 
 
-def _toggles_quote(*, word: str, quote: str, inside: bool) -> bool:
-    """Whether ``word`` opens ``quote``, or closes it when ``inside`` it.
-
-    An escaped quote (``\\"``, ``\\'``) does not count, except that inside
-    single quotes a backslash is literal, so ``\\'`` closes them.
-    """
-    escaped = 0 if inside and quote == "'" else word.count("\\" + quote)
-    return (word.count(quote) - escaped) % 2 == 1
-
-
 # An assigned value that runs on into the next word: `FOO=a\ b psql`.
 _ESCAPED_BLANK = "\\"
+_ANSI_C_QUOTE = "$'"
 
 
-def _open_value(*, word: str) -> str:
-    """What keeps an assigned value open past ``word``: the quote it opens,
-    :data:`_ESCAPED_BLANK` when it ends on an escaped blank, or nothing."""
-    quote = next(
-        (quote for quote in "'\"" if _toggles_quote(word=word, quote=quote, inside=False)), ""
-    )
-    trailing = len(word) - len(word.rstrip("\\"))
-    return quote or (_ESCAPED_BLANK if trailing % 2 == 1 else "")
+def _open_value(*, word: str, quote: str = "") -> str:
+    """What keeps an assigned value open past ``word``: the quote it is
+    still inside, :data:`_ESCAPED_BLANK` when it ends on an escaped blank,
+    or nothing. ``quote`` is the quote the value was inside before ``word``.
+
+    A backslash escapes the next character outside quotes, inside double
+    quotes and inside ``$'…'``, so only a quote after an odd run of them is
+    escaped (GH-2010). Inside single quotes a backslash is literal.
+    """
+    escaped = False
+    previous = ""
+    for char in word:
+        if escaped:
+            escaped = False
+            previous = ""
+            continue
+        if quote == "'":
+            quote = "" if char == "'" else quote
+        elif char == "\\":
+            escaped = True
+        elif quote:
+            quote = "" if char == quote[-1] else quote
+        elif char == "'":
+            quote = _ANSI_C_QUOTE if previous == "$" else char
+        elif char == '"':
+            quote = char
+        previous = char
+    if escaped and not quote:
+        return _ESCAPED_BLANK
+    return quote
 
 
 @dataclass
@@ -1607,14 +1620,11 @@ def fallback_calls(
         if skip_next:
             skip_next = False
             continue
-        if open_quote == _ESCAPED_BLANK:
-            # The value runs on past an escaped blank: `FOO=a\ b psql`.
-            open_quote = _open_value(word=word)
-            continue
         if open_quote:
-            # The rest of an assigned value with a blank: `FOO='a b' psql`.
-            if _toggles_quote(word=word, quote=open_quote, inside=True):
-                open_quote = ""
+            # The rest of an assigned value with a blank: `FOO='a b' psql`,
+            # or one that runs on past an escaped blank: `FOO=a\ b psql`.
+            inside = "" if open_quote == _ESCAPED_BLANK else open_quote
+            open_quote = _open_value(word=word, quote=inside)
             continue
         bare = _fallback_bare(word=word)
         # A redirect may be glued to the program: `psql<<EOF`.
@@ -3088,10 +3098,30 @@ def process_substitution_bodies(command: str) -> list[str]:
 # git subcommands that run a command given as an option value or as their
 # trailing words (GH-2005): `rebase -x`, `difftool -x`, `bisect run`,
 # `submodule foreach` and every `filter-branch --*-filter`.
-_GIT_EXEC_OPTIONS: dict[str, frozenset[str]] = {
-    "rebase": frozenset({"-x", "--exec"}),
-    "difftool": frozenset({"-x", "--extcmd"}),
+# git's parse-options takes any unique prefix of a long option, so
+# `--exe` is `--exec` (GH-2010). The transport options name the program
+# git starts for the other end: `fetch --upload-pack`, `push --exec`.
+# An ambiguous prefix makes git refuse to run, so reading every prefix
+# only over-reads. `config` holds `key=value`, and git may run the value.
+_GIT_PROGRAM_LONG_OPTIONS: dict[str, frozenset[str]] = {
+    "rebase": frozenset({"exec"}),
+    "difftool": frozenset({"extcmd"}),
+    "fetch": frozenset({"upload-pack"}),
+    "pull": frozenset({"upload-pack"}),
+    "clone": frozenset({"upload-pack", "config"}),
+    "ls-remote": frozenset({"upload-pack", "exec"}),
+    "push": frozenset({"receive-pack", "exec"}),
+    "archive": frozenset({"exec"}),
+    "fetch-pack": frozenset({"upload-pack", "exec"}),
+    "send-pack": frozenset({"receive-pack", "exec"}),
 }
+_GIT_PROGRAM_SHORT_OPTIONS: dict[str, frozenset[str]] = {
+    "rebase": frozenset({"-x"}),
+    "difftool": frozenset({"-x"}),
+    "clone": frozenset({"-u"}),
+}
+_GIT_CONFIG_OPTION = "config"
+_LONG_OPTION_PREFIX = "--"
 _GIT_FILTER_BRANCH = "filter-branch"
 _GIT_FILTER_OPTION_RE = re.compile(r"^--(?:[a-z-]+-filter|setup)$")
 _GIT_SUBMODULE = "submodule"
@@ -3111,6 +3141,34 @@ def _git_filter_commands(*, words: list[str]) -> list[str]:
             commands.append(value)
         elif idx + 1 < len(words):
             commands.append(words[idx + 1])
+    return commands
+
+
+def _git_long_option(*, word: str, options: frozenset[str]) -> str:
+    """The option in ``options`` that ``word`` abbreviates, or nothing."""
+    if not word.startswith(_LONG_OPTION_PREFIX):
+        return ""
+    name = word.partition("=")[0].removeprefix(_LONG_OPTION_PREFIX)
+    if not name:
+        return ""
+    return next((option for option in sorted(options) if option.startswith(name)), "")
+
+
+def _git_program_commands(*, parts: list[str], subcommand: str) -> list[str]:
+    options = _GIT_PROGRAM_LONG_OPTIONS[subcommand]
+    commands = _program_option_commands(
+        parts=parts, options=_GIT_PROGRAM_SHORT_OPTIONS.get(subcommand, frozenset())
+    )
+    for idx, word in enumerate(parts[1:], start=1):
+        option = _git_long_option(word=word, options=options)
+        if not option:
+            continue
+        _, equals, value = word.partition("=")
+        if not equals:
+            value = parts[idx + 1] if idx + 1 < len(parts) else ""
+        if option == _GIT_CONFIG_OPTION:
+            value = value.partition("=")[2].lstrip(_GIT_SHELL_ALIAS)
+        commands.append(value)
     return commands
 
 
@@ -3142,9 +3200,9 @@ def git_exec_commands(*, parts: list[str]) -> list[str]:
         return []
     words = parts[1:]
     commands: list[str] = []
-    for subcommand, options in _GIT_EXEC_OPTIONS.items():
+    for subcommand in _GIT_PROGRAM_LONG_OPTIONS:
         if subcommand in words:
-            commands.extend(_program_option_commands(parts=parts, options=options))
+            commands.extend(_git_program_commands(parts=parts, subcommand=subcommand))
     if _GIT_FILTER_BRANCH in words:
         commands.extend(_git_filter_commands(words=words))
     if _GIT_SUBMODULE in words:
