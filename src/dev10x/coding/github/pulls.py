@@ -15,6 +15,7 @@ from typing import Any
 from dev10x.coding.coding_script import coding_script
 from dev10x.coding.github import milestones
 from dev10x.core.domain.checkout import (
+    BASE_BRANCH_NAMES,
     commits_ahead,
     new_git_context,
     resolve_checkout,
@@ -33,13 +34,29 @@ from dev10x.core.subprocess_utils import parse_key_value_output
 
 # Branch names that are never a legitimate PR head — HEAD on one of these
 # when opening a PR signals a wrong/unbound working directory (GH-873 F1).
-_BASE_BRANCH_NAMES = frozenset({"develop", "development", "main", "master", "trunk"})
+_BASE_BRANCH_NAMES = frozenset(BASE_BRANCH_NAMES)
 
 
-async def _checkout_payload() -> dict[str, str]:
+async def _checkout_payload() -> dict[str, str | None]:
     # GH-2045: lets a caller see it acted on a checkout other than its own.
     checkout = await asyncio.to_thread(resolve_checkout, context=new_git_context())
     return checkout.as_payload()
+
+
+def _empty_head_error(*, head: str | None, measured: str, cwd: str | None) -> str:
+    if head:
+        return (
+            f"Refusing to create a PR (GH-2045): head='{head}' has no commits "
+            f"ahead of the base branch, measured from {cwd}, so nothing was "
+            "pushed. Check that head= names your work branch, and pass cwd= "
+            "(your worktree path) if this is not your checkout."
+        )
+    return (
+        f"Refusing to create a PR from '{measured}' in {cwd} (GH-2045): it has "
+        "no commits ahead of the base branch, so nothing was pushed. An empty "
+        "head usually means the call resolved the wrong checkout — pass cwd= "
+        "(your worktree path) and head=."
+    )
 
 
 async def pr_get(
@@ -165,15 +182,10 @@ async def create_pr(
         head=current_branch,
         base_branch=base_branch,
     )
+    measured = {**checkout.as_payload(), "head": current_branch, "commits_ahead": ahead}
     if ahead == 0:
         return err(
-            f"Refusing to create a PR from '{current_branch}' in {checkout.cwd} "
-            "(GH-2045): it has no commits ahead of the base branch, so nothing "
-            "was pushed. An empty head usually means the call resolved the "
-            "wrong checkout — pass cwd= (your worktree path) and head=.",
-            cwd=checkout.cwd,
-            branch=current_branch,
-            commits_ahead=0,
+            _empty_head_error(head=head, measured=current_branch, cwd=checkout.cwd), **measured
         )
 
     references = (
@@ -214,7 +226,7 @@ async def create_pr(
     payload: dict[str, Any] = {
         "pr_number": int(pr_number),
         "url": url,
-        "checkout": {**checkout.as_payload(), "commits_ahead": ahead},
+        "checkout": measured,
     }
 
     # Carries the resolved repo forward to the read-back below, so the
