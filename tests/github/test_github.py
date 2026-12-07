@@ -2342,8 +2342,13 @@ class TestUpdatePr:
     ) -> None:
         mock_api.return_value = _completed(stdout="{}")
 
-        with patch("dev10x.coding.github.pulls.pr_get", new_callable=AsyncMock) as mock_get:
+        with (
+            patch("dev10x.coding.github.pulls.pr_get", new_callable=AsyncMock) as mock_get,
+            patch("dev10x.core.domain.git_context.GitContext") as mock_ctx,
+        ):
             mock_get.return_value = ok({"body": "new body"})
+            mock_ctx.return_value.toplevel = "/wt"
+            mock_ctx.return_value.branch = "feature"
             result = await gh.update_pr(pr_number=42, body="new body")
 
         assert isinstance(result, SuccessResult)
@@ -2352,6 +2357,8 @@ class TestUpdatePr:
             "url": "https://github.com/owner/repo/pull/42",
             # GH-1424: the write is read back, not assumed.
             "write_verified": True,
+            # GH-2045: which checkout the call resolved.
+            "checkout": {"cwd": "/wt", "branch": "feature"},
         }
         mock_api.assert_awaited_once()
         call = mock_api.call_args

@@ -14,6 +14,11 @@ from typing import Any
 
 from dev10x.coding.coding_script import coding_script
 from dev10x.coding.github import milestones
+from dev10x.core.domain.checkout import (
+    commits_ahead,
+    new_git_context,
+    resolve_checkout,
+)
 from dev10x.core.domain.common.result import ErrorResult, Result, err, ok
 from dev10x.core.domain.pr_body import (
     built_trailer_error,
@@ -29,6 +34,12 @@ from dev10x.core.subprocess_utils import parse_key_value_output
 # Branch names that are never a legitimate PR head — HEAD on one of these
 # when opening a PR signals a wrong/unbound working directory (GH-873 F1).
 _BASE_BRANCH_NAMES = frozenset({"develop", "development", "main", "master", "trunk"})
+
+
+async def _checkout_payload() -> dict[str, str]:
+    # GH-2045: lets a caller see it acted on a checkout other than its own.
+    checkout = await asyncio.to_thread(resolve_checkout, context=new_git_context())
+    return checkout.as_payload()
 
 
 async def pr_get(
@@ -100,17 +111,6 @@ async def create_pr(
     head_repo: str | None = None,
     repo: str | None = None,
 ) -> Result[dict[str, Any]]:
-    # Assert-or-refuse against a wrong/unbound CWD (GH-873 F1). A
-    # worktree-isolated swarm child that omits `cwd=` resolves to the
-    # long-lived MCP process's own CWD (the orchestrator's), which is
-    # typically the base branch — create-pr.sh would then push that base
-    # branch and open a PR from it (a stray-branch failure). HEAD on a base
-    # branch is never a legitimate PR source, so refuse loudly and name the
-    # cause instead of silently pushing the wrong branch. GitContext resolves
-    # through the effective-CWD seam, so an explicit `cwd=` (bound by the MCP
-    # wrapper's use_cwd) is honoured here.
-    from dev10x.core.domain.git_context import GitContext
-
     # The Job Story markers are checked on whatever text actually
     # becomes the PR body (GH-1073): with `body=` the caller supplies
     # the whole body, so validating `job_story` would police a string
@@ -132,10 +132,16 @@ async def create_pr(
                 "and pass job_story= instead."
             )
 
-    # Assert-or-refuse against a wrong/unbound CWD (GH-873 F1) — see the
-    # note above. An explicit `head=` names the branch outright, so the
-    # check applies to that instead of the resolved CWD (GH-1073).
-    current_branch = head or await asyncio.to_thread(lambda: GitContext().branch)
+    # Assert-or-refuse against a wrong/unbound CWD (GH-873 F1). A
+    # worktree-isolated swarm child that omits `cwd=` resolves to the
+    # long-lived MCP process's own CWD (the orchestrator's). HEAD on a base
+    # branch is never a legitimate PR source, so refuse loudly. GitContext
+    # resolves through the effective-CWD seam, so an explicit `cwd=` (bound
+    # by the MCP wrapper's use_cwd) is honoured here. An explicit `head=`
+    # names the branch outright, so the check applies to that (GH-1073).
+    context = new_git_context()
+    checkout = await asyncio.to_thread(resolve_checkout, context=context)
+    current_branch = head or checkout.branch
     if current_branch in _BASE_BRANCH_NAMES:
         if head:
             return err(
@@ -149,6 +155,25 @@ async def create_pr(
             "call resolved to the wrong working directory. Pass an explicit "
             "cwd= (the worktree path) so the PR is created from your feature "
             "branch, not the base."
+        )
+
+    # GH-2045: the dispatcher's checkout is usually a feature branch with
+    # nothing on it, which the guard above lets through.
+    ahead = await asyncio.to_thread(
+        commits_ahead,
+        context=context,
+        head=current_branch,
+        base_branch=base_branch,
+    )
+    if ahead == 0:
+        return err(
+            f"Refusing to create a PR from '{current_branch}' in {checkout.cwd} "
+            "(GH-2045): it has no commits ahead of the base branch, so nothing "
+            "was pushed. An empty head usually means the call resolved the "
+            "wrong checkout — pass cwd= (your worktree path) and head=.",
+            cwd=checkout.cwd,
+            branch=current_branch,
+            commits_ahead=0,
         )
 
     references = (
@@ -186,7 +211,11 @@ async def create_pr(
     lines = result.stdout.strip().split("\n")
     pr_number = lines[-1]
     url = next((line for line in lines if line.startswith("http")), f"PR #{pr_number}")
-    payload: dict[str, Any] = {"pr_number": int(pr_number), "url": url}
+    payload: dict[str, Any] = {
+        "pr_number": int(pr_number),
+        "url": url,
+        "checkout": {**checkout.as_payload(), "commits_ahead": ahead},
+    }
 
     # Carries the resolved repo forward to the read-back below, so the
     # two calls cannot disagree about which repository this PR is in.
@@ -280,7 +309,11 @@ async def update_pr(
             return err(result.stderr.strip())
 
     url = f"https://github.com/{repo_ref}/pull/{pr_number}"
-    payload: dict[str, Any] = {"pr_number": pr_number, "url": url}
+    payload: dict[str, Any] = {
+        "pr_number": pr_number,
+        "url": url,
+        "checkout": await _checkout_payload(),
+    }
 
     if milestone is not None:
         milestone_result = await _set_pr_milestone(
@@ -396,7 +429,12 @@ async def pr_ready(
         return err(result.stderr.strip() or result.stdout.strip())
 
     url = f"https://github.com/{repo_ref}/pull/{pr_number}"
-    payload: dict[str, Any] = {"pr_number": pr_number, "url": url, "repo": str(repo_ref)}
+    payload: dict[str, Any] = {
+        "pr_number": pr_number,
+        "url": url,
+        "repo": str(repo_ref),
+        "checkout": await _checkout_payload(),
+    }
 
     # GH-1424: `draft` used to be the `undo` argument echoed back, so it
     # could never disagree with the request and carried no information

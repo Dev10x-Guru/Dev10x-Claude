@@ -3,7 +3,8 @@
 Behavioural caveats moved out of `.claude/rules/mcp-tools.md`
 § Canonical Parameter Shapes (GH-1606): `run_node_tests`,
 `create_pr(closes=…)`, `issue_create` / `issue_close`, `push_safe`,
-`unresolved_threads` and `bot_review_status`.
+the write wrappers' `checkout` payload, `unresolved_threads` and
+`bot_review_status`.
 
 - `run_node_tests` detects its runner when `runner` is omitted (GH-1683):
   `vitest.config.*` → vitest; `jest.config.*` or a `jest` key in
@@ -43,6 +44,24 @@ Behavioural caveats moved out of `.claude/rules/mcp-tools.md`
   "push_failed"}` with no further diagnostic; a successful push may
   return `{}` — treat any non-`error` payload without
   `"pushed": false` as success.
+
+- **Which checkout did the write act on (GH-2045)?** Without `cwd=` a
+  wrapper resolves the MCP server's own directory, which for a subagent
+  is its dispatcher's checkout. `create_pr`, `update_pr`, `pr_ready`
+  and `push_safe` return a `checkout` object on success: `cwd` (the
+  resolved toplevel, or `unknown`) and `branch` (its HEAD). Compare it
+  with the worktree you meant before reporting success. `create_pr`
+  and `push_safe` add `commits_ahead`: the head's commits past
+  `origin/<base>`, or `null` when no base ref could be read.
+
+- `create_pr` refuses a head with zero commits ahead of the base
+  (GH-2045) before anything is pushed. The error names the resolved
+  directory and branch and carries them as `cwd`, `branch` and
+  `commits_ahead: 0`. The base is `base_branch=` when given, else the
+  first of `develop`, `development`, `main`, `master`, `trunk` on
+  origin, as `detect-base-branch.sh` picks it. An unreadable count
+  (`null`) does not refuse. `push_safe` only reports the count: a
+  zero-ahead push is how a new branch is first published.
 
 - `push_safe` protection resolves in three tiers (GH-1031): a
   non-empty `protected_branches` argument, else the durable

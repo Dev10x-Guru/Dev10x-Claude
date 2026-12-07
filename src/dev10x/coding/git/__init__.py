@@ -8,10 +8,12 @@ All public functions are async to avoid blocking the MCP event loop.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
 from dev10x.coding.coding_script import coding_script
+from dev10x.core.domain.checkout import commits_ahead, new_git_context, resolve_checkout
 from dev10x.core.domain.common.branch_name import BranchName
 from dev10x.core.domain.common.result import Result, SuccessResult, err, ok
 from dev10x.core.domain.documents.session_yaml import SessionYamlDocument
@@ -114,7 +116,19 @@ async def push_safe(
     for pb in _resolve_protected_branches(protected_branches) or []:
         cmd_args.extend(["--protected", pb])
 
-    return await _run_git_script(coding_script(skill="git", rel="git-push-safe.sh"), *cmd_args)
+    result = await _run_git_script(coding_script(skill="git", rel="git-push-safe.sh"), *cmd_args)
+    if not isinstance(result, SuccessResult):
+        return result
+    # GH-2045: a zero-ahead push is how a branch is first published, so it
+    # is reported here rather than refused as create_pr does.
+    return ok({**result.value, "checkout": await asyncio.to_thread(_measured_checkout)})
+
+
+def _measured_checkout() -> dict[str, Any]:
+    context = new_git_context()
+    checkout = resolve_checkout(context=context)
+    ahead = commits_ahead(context=context, head=checkout.branch, base_branch=None)
+    return {**checkout.as_payload(), "commits_ahead": ahead}
 
 
 def qualify_base_ref(base_ref: str, *, remote_exists: bool) -> str:
