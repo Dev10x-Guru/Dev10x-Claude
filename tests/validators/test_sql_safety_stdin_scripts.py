@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import pytest
 
+from dev10x.core.validators import sql_safety
 from dev10x.core.validators.execution_safety import ExecutionSafetyValidator
 from dev10x.core.validators.sql_safety import (
     DIRECT_PSQL_MSG,
+    WRAPPED_STDIN_UNREAD_MSG,
     WRAPPED_WRITE_HINT,
     SqlSafetyValidator,
 )
@@ -183,7 +185,6 @@ class TestWrappedPsqlReadsSqlOnStdin:
             "printf 'SELECT 1%bDR%bP TABLE t' '\\x3b ' '\\x4f' | docker exec -i pg psql",
             "printf 'SELECT pg_\\x74erminate_backend(1)' | docker exec -i pg psql",
             "printf 'SELECT %s;\\n' 1 2 | docker exec -i pg psql",
-            "printf '%s' a b c d e f g h i 'DROP TABLE t' | docker exec -i pg psql",
             "docker exec -i c psql <<-EOF\n\tDROP TABLE x\n\tEOF",
             'docker exec -i c psql <<"EOF"\nDROP TABLE x\nEOF',
             "docker exec -i c psql <<< $'DR\\x4fP TABLE x'",
@@ -232,3 +233,72 @@ class TestWrappedPsqlReadsSqlOnStdin:
     )
     def test_allows_reads(self, command: str) -> None:
         assert _blocks(command=command) is False
+
+
+class _CountingStr(str):
+    """A format string that counts how often its characters are read."""
+
+    reads = 0
+
+    def __getitem__(self, key: int | slice) -> str:  # type: ignore[override]
+        self.reads += 1
+        return str.__getitem__(self, key)
+
+
+class TestPrintfProducerForWrappedPsql:
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "printf '%ls%ls TABLE t\\n' DR OP | docker exec -i db psql",
+            "printf '%*s%*s TABLE t' 0 DR 0 OP | docker exec -i db psql",
+            "printf \"%'s%'s TABLE t\" DR OP | docker exec -i db psql",
+            "printf '%.*s%s TABLE t' 2 DRX OP | docker exec -i db psql",
+            "printf -- 'DR\\x4fP TABLE t\\n' | docker exec -i db psql",
+            "printf -- '%b' 'DR\\x4fP TABLE t' | docker exec -i db psql",
+            "command printf 'DROP TABLE t' | docker exec -i db psql",
+            "builtin printf 'DROP TABLE t' | docker exec -i db psql",
+            "env X=1 printf 'DROP TABLE t' | docker exec -i db psql",
+            "FOO='a b' printf 'DROP TABLE t' | docker exec -i db psql",
+            "command echo 'DROP TABLE t' | docker exec -i db psql",
+            "echo 'DROP TABLE t' | docker exec -i db psql -o -V",
+            "echo 'DROP TABLE t' | docker exec -i db psql -L -l",
+            "echo 'DROP TABLE t' | docker exec -i db psql --output -l",
+            "echo 'DROP TABLE t' | docker exec -i db psql -U -V",
+        ],
+    )
+    def test_blocks_writes(self, command: str) -> None:
+        assert _blocks(command=command) is True
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "printf '%s' D R O P ' ' T A B L E ' ' t | docker exec -i db psql",
+            "printf '%b;' 1 2 3 4 5 6 7 8 'DR\\x4fP TABLE t' | docker exec -i db psql",
+            "printf '%s' a b c d e f g h i 'DROP TABLE t' | docker exec -i pg psql",
+        ],
+    )
+    def test_refuses_output_past_the_pass_cap(self, command: str) -> None:
+        assert _message(command=command) == WRAPPED_STDIN_UNREAD_MSG
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "printf '%s %s\\n' SELECT 1 | docker exec -i db psql",
+            "printf '%-10s\\n' 'SELECT 1' | docker exec -i db psql",
+            "printf -- 'SELECT 1\\n' | docker exec -i db psql",
+            "command printf 'SELECT 1' | docker exec -i db psql",
+            "printf 'SELECT 1%' | docker exec -i db psql",
+            "printf 'SELECT 1%5' | docker exec -i db psql",
+        ],
+    )
+    def test_allows_reads(self, command: str) -> None:
+        assert _blocks(command=command) is False
+
+    def test_reads_a_directive_in_linear_time(self) -> None:
+        reads: list[int] = []
+        for size in (1000, 2000):
+            counted = _CountingStr("%" + "0" * size + "!")
+            sql_safety._printf_output(operands=[counted], decode=False)
+            reads.append(counted.reads)
+
+        assert reads[1] <= 2 * reads[0] + 4
